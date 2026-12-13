@@ -11,6 +11,8 @@
 set -euo pipefail
 
 SIDE=${1:-left}
+WATCH_RELEASE=0
+if [[ ${2:-} == --watch-release ]]; then WATCH_RELEASE=1; fi
 DRY=${DRY:-0}
 PORT=${PORT:-/dev/ttyS1}
 
@@ -77,25 +79,30 @@ declare -A SID=([H]=8 [P]=16 [E]=5 [X]=24 [G]=7 [F]=6 [S]=19 [W]=23 [M]=13)
 
 # 轨迹从静止出发，分别校验每段的平均角速度和相邻段的速度变化。
 # 校验含起止零速。时间单位 ms，速度单位 0.001°/s。
+check_speed() {
+    local prev=$1 v=$2 ms=$3 delta
+    delta=$((v - prev))
+    if ((v > 25000 || delta > 80 * ms || delta < -80 * ms)); then
+        echo '[ERROR] 颈部指令超速或相邻段速度变化过大' >&2
+        exit 2
+    fi
+}
+
 plan_neck() {
-    local i j ms v prev=0 delta
+    local steps=$1 i j ms v prev=0
     NECK_MS=()
-    for ((i=0; i<STEPS; i++)); do
-        j=$((i < STEPS/2 ? i : STEPS-1-i))
+    for ((i=0; i<steps; i++)); do
+        j=$((i < steps/2 ? i : steps-1-i))
         ms=$(((RAMP_MS[j] * POSE_MS + 3320*20 - 1) / (3320*20) * 20))
         v=$((2000000 / ms))
-        delta=$((v - prev))
-        if ((v > 25000 || delta > 80 * ms || delta < -80 * ms)); then
-            echo '[ERROR] 颈部指令超速或相邻段速度变化过大' >&2
-            exit 2
-        fi
+        check_speed "$prev" "$v" "$ms"
         NECK_MS+=("$ms")
         prev=$v
     done
-    if ((prev > 80 * ms)); then exit 2; fi
+    check_speed "$prev" 0 "$ms"
 }
 
-plan_neck
+plan_neck "$STEPS"
 ELAPSED_MS=0
 HOLD_APPLIED=0
 # 当前接口没有角度反馈。只接受已确认的静止中位，异常退出保留互斥目录。
@@ -191,62 +198,103 @@ move() {
     fi
 }
 
-neck_pose() {
-    local direction=$1 i n pan tilt g f s w
-    for ((i=0; i<STEPS; i++)); do
-        if [[ $direction == out ]]; then
-            n=$((i+1))
-            g=$((100 - (70*n+10)/20)); s=$g
-            f=$((100 + 2*n)); w=$f
-        else
-            n=$((STEPS-1-i))
-            g=$((100 - (45*n+10)/20)); s=$((100 + (45*n+10)/20))
-            f=$((100 - n)); w=$((100 + (10*n+10)/20))
+# 仅由严格模式传入独立的标准输入管道。松手会收尾，控制程序退出则停止发帧并留锁。
+check_release() {
+    local msg
+    if ((WATCH_RELEASE)) && read -r -t 0; then
+        if ! read -r -t 0.1 msg || [[ $msg != release ]]; then
+            echo '[ERROR] 控制管道已断开或消息无效，停止发帧' >&2
+            exit 1
         fi
-        pan=$((90 + (PAN-90)*n/20))
-        tilt=$((90+n))
-        if ((NECK_PREVIEW)); then
-            move "${NECK_MS[i]}" P:$pan H:$tilt
-        else
-            move "${NECK_MS[i]}" P:$pan H:$tilt G:$g F:$f S:$s W:$w
-        fi
-    done
+        RELEASED=1
+    fi
 }
 
-neck_pose out
-if ((NECK_PREVIEW == 0)); then
-    # 2) 好奇表情：左外眉高、左内眉居中偏下；右外眉下、右内眉居中偏上
-    #    外眉小=高 -> G:55；内眉大=高 -> F:80(偏下)
-    #    右外眉大=下 -> S:145；右内眉 W:110(居中偏上)
-    move "$BROW_MS" G:55 F:80 S:145 W:110
+# 回中从最后一条已完成的目标出发，眉毛沿当前表情回收。
+neck_step() {
+    local n=$1 ms=$2 pan tilt g f s w
+    pan=$((90 + (PAN-90)*n/20))
+    tilt=$((90+n))
+    if ((NECK_PREVIEW)); then
+        move "$ms" P:$pan H:$tilt
+    else
+        if ((CURIOUS)); then
+            g=$((100 - (45*n+10)/20)); s=$((100 + (45*n+10)/20))
+            f=$((100 - n)); w=$((100 + (10*n+10)/20))
+        else
+            g=$((100 - (70*n+10)/20)); s=$g
+            f=$((100 + 2*n)); w=$f
+        fi
+        move "$ms" P:$pan H:$tilt G:$g F:$f S:$s W:$w
+    fi
+    POSITION=$n
+    check_release
+}
 
-    # 3) 嘴巴开合 6 次（闭=135，开=85；走 50° 行程，留够加减速时间）
-    #    前 EAR_FLAPS 次同时甩被抬起那侧的耳朵：同一帧一起下发，两只舵机并行运动，
-    #    所以不额外加时间；剩下的次数只动嘴。另一侧耳朵全程保持静止位。
-    for ((i = 0; i < 6; i++)); do
+turn_out() {
+    local i ms last_ms
+    check_release
+    for ((i=0; i<STEPS && !RELEASED; i++)); do
+        neck_step "$((i+1))" "${NECK_MS[i]}"
+    done
+    if ((POSITION == 0 || POSITION == STEPS)); then return; fi
+
+    # 已松手：从当前分段速度减到零。只追加更慢的段，最多两步，绝不越过端点。
+    last_ms=${NECK_MS[POSITION-1]}
+    for ms in "${NECK_MS[5]:-0}" "${NECK_MS[0]}"; do
+        if ((POSITION < STEPS && ms > last_ms)); then
+            check_speed "$((2000000 / last_ms))" "$((2000000 / ms))" "$ms"
+            neck_step "$((POSITION+1))" "$ms"
+            last_ms=$ms
+        fi
+    done
+    check_speed "$((2000000 / last_ms))" 0 "$last_ms"
+}
+
+glance() {
+    local i wait_ms delay cycles=6
+    # 牵手时短暂注视，保持牵手也按时回中。独立演示保留原表情时长。
+    if ((WATCH_RELEASE)); then cycles=2; fi
+    move "$BROW_MS" G:55 F:80 S:145 W:110
+    CURIOUS=1
+    check_release
+    for ((i=0; i<cycles && !RELEASED; i++)); do
+        # 已经张嘴时先闭嘴、收耳，再退出，避免停在半个表情。
         if ((i < EAR_FLAPS)); then
             move "$MOUTH_MS" M:85 "$EAR:$EAR_OUT"
+            check_release
             move "$MOUTH_MS" M:135 "$EAR:$EAR_REST"
         else
             move "$MOUTH_MS" M:85
+            check_release
             move "$MOUTH_MS" M:135
         fi
+        check_release
     done
-
-    # 4) 保持到最短时长后，颈部和眉毛分段回中
-    if ((ELAPSED_MS < HOLD_TOTAL_MS)); then
-        pad=$((HOLD_TOTAL_MS - ELAPSED_MS))
-        printf '[保持] 还需 %d ms\n' "$pad"
-        sleep_ms=$((pad + GUARD_MS))
+    while ((!RELEASED && ELAPSED_MS < HOLD_TOTAL_MS)); do
+        wait_ms=$((HOLD_TOTAL_MS - ELAPSED_MS))
+        if ((wait_ms > 100)); then wait_ms=100; fi
         if [[ $DRY != 1 ]]; then
-            printf -v delay '%d.%03d' "$((sleep_ms/1000))" "$((sleep_ms%1000))"
+            printf -v delay '0.%03d' "$wait_ms"
             sleep "$delay"
         fi
-        ELAPSED_MS=$((ELAPSED_MS + sleep_ms))
-    fi
+        ELAPSED_MS=$((ELAPSED_MS + wait_ms))
+        check_release
+    done
+}
 
+POSITION=0
+CURIOUS=0
+RELEASED=0
+turn_out
+if ((!NECK_PREVIEW && !RELEASED)); then glance; fi
+if ((POSITION > 0)); then
+    # 部分转头也要从慢到快再减速，不能直接截取原回程的高速段。
+    plan_neck "$POSITION"
+    for ((i=0; POSITION>0; i++)); do
+        neck_step "$((POSITION-1))" "${NECK_MS[i]}"
+    done
 fi
-neck_pose back
 if [[ $DRY != 1 ]]; then
     release_head
     rmdir "$NECK_LOCK"

@@ -2,6 +2,7 @@
 """结合肩部角度、语音状态和外部牵手信号，触发同侧头部表情。"""
 import argparse
 import json
+import math
 import os
 import signal
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 import urllib.request
+from threading import Event
 
 JOINTS_URL = 'http://127.0.0.1:8082/api/joints'
 # mouth_talk 的只读状态接口（speaking / enabled / tts_samples）。
@@ -51,26 +53,47 @@ def look_side(side, flip=False):
 
 
 def run_look(side, flip=False, dry=False, log=print, hold=0.0,
-             script=None):
-    """执行整段：转向抬手侧 + 抬头20° + 四眉全抬 → 好奇眉 → 嘴开合6次 → 5s后回中。
-
-    时序与角度都在 curious_look.sh 里（参考已验证的增量帧写法：
-    每帧只改要动的通道，其余沿用上段目标，所以头转过去后不会被眉毛/嘴巴带回正）。
-    """
+             script=None, released=None):
+    """松手只通知脚本提前收尾，脚本负责减速、回中和释放独占。"""
     s = look_side(side, flip)
     path = script or os.path.join(SCRIPT_DIR, LOOK_SCRIPT)
     if dry:
         log('%s DRY curious=%s' % (ts(), s))
         return True
+    cmd = ['bash', path, s]
+    if released is not None:
+        if released.is_set():
+            log('%s LOOK_SKIP_RELEASED %s' % (ts(), side))
+            return True
+        cmd.append('--watch-release')
     try:
-        r = subprocess.run(['bash', path, s], capture_output=True,
-                           text=True, timeout=45)
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as proc:
+            deadline = time.monotonic() + 45
+            try:
+                while released is not None and proc.poll() is None:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(cmd, 45)
+                    if released.wait(0.03):
+                        try:
+                            proc.stdin.write(b'release\n')
+                            proc.stdin.flush()
+                            log('%s LOOK_RELEASE %s' % (ts(), side))
+                        except BrokenPipeError:
+                            pass  # 脚本刚好结束
+                        break
+                # 等到回中结束才释放 busy。保持管道打开，脚本可区分松手和父进程退出。
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except BaseException:
+                proc.kill()
+                raise
+            error = proc.stderr.read(640).decode('utf-8', errors='replace')
     except Exception as e:
         log('%s LOOK_FAIL %s %s' % (ts(), s, e))
         return False
-    if r.returncode != 0:
+    if proc.returncode != 0:
         log('%s LOOK_REJECT %s rc=%d %s'
-            % (ts(), s, r.returncode, (r.stderr or '').strip()[:160]))
+            % (ts(), s, proc.returncode, error.strip()[:160]))
         return False
     if hold > 0:
         time.sleep(hold)
@@ -216,7 +239,7 @@ class HoldFileWatcher(threading.Thread):
             side_raw = o.get('side')
             side = (side_raw if isinstance(side_raw, str)
                     and side_raw in ('left', 'right') else None)
-            if side_raw is not None and side is None:
+            if 'side' in o and side is None:
                 # 声明了侧别却写错：不猜。尤其不能把坏侧别放大成「两侧松手」
                 self._bad_line()
                 return None
@@ -253,9 +276,10 @@ class HoldFileWatcher(threading.Thread):
         if cmd in ('left', 'right'):
             return ('hold', cmd, None, None)
         if cmd in ('release', 'letgo', 'released', 'idle', 'none'):
-            side = parts[1].strip() if len(parts) > 1 else None
-            return ('release', side if side in ('left', 'right') else None,
-                    None, None)
+            if len(parts) > 2 or (len(parts) == 2 and parts[1] not in ('left', 'right')):
+                self._bad_line()
+                return None
+            return ('release', parts[1] if len(parts) == 2 else None, None, None)
         self._bad_line()
         return None
 
@@ -303,18 +327,20 @@ class HoldFileWatcher(threading.Thread):
         if st.st_size == self._offset:
             return 0
         try:
-            with open(self.path, 'r', encoding='utf-8',
-                      errors='replace') as f:
+            with open(self.path, 'rb') as f:
                 f.seek(self._offset)
                 lines = f.readlines()
                 self._offset = f.tell()
+                # 只处理整行，避免把尚未写完的 "release right" 当成双侧松手。
+                if lines and not lines[-1].endswith(b'\n'):
+                    self._offset -= len(lines.pop())
         except OSError as e:
             self._log('%s HOLD_FILE_FAIL %s' % (ts(), e))
             return 0
         n = 0
         for line in lines:
             self.stats['lines'] += 1
-            got = self._parse(line)
+            got = self._parse(line.decode('utf-8', errors='replace'))
             if got is None:
                 continue
             kind, side, seq, t_src = got
@@ -322,7 +348,10 @@ class HoldFileWatcher(threading.Thread):
             if t_src is not None:
                 try:
                     t_src = float(t_src)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
+                    self._bad_line()
+                    continue
+                if not math.isfinite(t_src):
                     self._bad_line()
                     continue
                 t_src_used = t_src
@@ -339,6 +368,9 @@ class HoldFileWatcher(threading.Thread):
                 t_mono = now - max(age, 0.0)
             else:
                 t_mono = now
+                # 同轮读到无时间戳的握持与松手时，保留事件先后，不给握持样本补时间。
+                if kind in ('release', 'invalid') and now in self.tracker.last_time.values():
+                    t_mono = math.nextafter(now, math.inf)
             if kind == 'release':
                 ok = self.tracker.release(side, t_mono, seq=seq,
                                           source='file', t_src=t_src_used,
@@ -438,10 +470,10 @@ class Session(object):
 
     def finish(self, now=None, side=None, ok=None):
         now = self.clock() if now is None else now
-        self.busy = False
         self.det.notify_done(now)
         if self.det_cmp is not None:
             self.det_cmp.notify_done(now)
+        self.busy = False
         if side is not None or ok is not None:
             # 动作执行结果单独落盘（判定/派发/执行三层分开统计）
             self._write({'kind': 'action_result', 'side': side,
@@ -531,7 +563,7 @@ def main(argv=None):
                         '容差内的超前样本按到达时间记，不延长有效期）')
     # ---- 运行 ----
     p.add_argument('--hold', type=float, default=0.0,
-                   help='整段做完后额外停留秒数（完整表情约 12 秒）')
+                   help='完成回中后额外等待秒数（不延长注视）')
     p.add_argument('--flip-pan', action='store_true')
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--test-look', choices=['left', 'right'])
@@ -560,13 +592,21 @@ def main(argv=None):
         except Exception as e:
             print('%s RECORD_DISABLED %s' % (ts(), e), flush=True)
 
-    def record_hold_event(kind, side, t, seq=None, **extra):
+    # 同一时间至多执行一个表情。每次派发用全新的事件，旧松手不影响下一次。
+    active_look = None
+
+    def on_hold_event(kind, side, t, seq=None, **extra):
         """原始牵手事件落盘（回放只认这些，不认判定结果）。
 
         ``t_mono`` 是**到达时间**（本地单调），``t_sample`` 是**判定用的采样
         时刻**（到达减样本年龄，新鲜度按它算），``t_src`` 是来源端墙钟。
         回放按到达顺序喂入、按采样时刻算新鲜度、按来源时间验新，三者必须分开存。
         """
+        # 仅接收 tracker 验新通过的明确松手。锁存到动作结束，快速再牵也不撤销。
+        current = active_look
+        if (current is not None and kind == 'hold_release' and extra.get('verified')
+                and side in (None, current[0])):
+            current[1].set()
         if recorder is None:
             return
         ev = {'kind': kind, 'side': side, 'seq': seq,
@@ -598,7 +638,7 @@ def main(argv=None):
     handhold = HandHoldTracker(min_samples=a.hold_min_samples,
                                window=a.hold_window,
                                release_grace=a.hold_grace,
-                               on_event=record_hold_event)
+                               on_event=on_hold_event)
 
     common = dict(threshold=a.threshold, sustain=a.sustain, rearm=a.rearm,
                   cooldown=a.cooldown, max_age=a.max_age, max_gap=a.max_gap,
@@ -646,22 +686,34 @@ def main(argv=None):
                                         'max_age': a.hold_max_age,
                                         'clock_skew': a.hold_clock_skew}})
 
-    def worker(side):
+    def worker(side, released):
         """动作线程：跑完（或抛异常）都必须交回会话，否则会话永久忙。"""
+        nonlocal active_look
         ok = False
         try:
-            ok = run_look(side, a.flip_pan, a.dry_run, hold=a.hold)
+            ok = run_look(side, a.flip_pan, a.dry_run, hold=a.hold, released=released)
         except Exception as e:                      # noqa: BLE001
             print('%s LOOK_FAILED %s %s: %s' % (ts(), side, type(e).__name__, e),
                   flush=True)
         finally:
+            active_look = None
             if not ok:
                 print('%s LOOK_NOT_OK %s（动作返回失败，已释放忙碌状态；'
                       '冷却后仍可接受下一次合法请求）' % (ts(), side), flush=True)
             sess.finish(time.monotonic(), side=side, ok=ok)
 
-    sess.launch = lambda side: threading.Thread(
-        target=worker, args=(side,), daemon=True).start()
+    def launch(side):
+        nonlocal active_look
+        released = None
+        if strict:
+            # 监听的是机器人被牵的手，--flip-pan 只改变舵机方向。
+            released = Event()
+            active_look = (side, released)
+            if handhold.state(side, time.monotonic()) == HandHoldTracker.RELEASED:
+                released.set()
+        threading.Thread(target=worker, args=(side, released), daemon=True).start()
+
+    sess.launch = launch
 
 
     print('%s ARM_LOOK_START mode=%s threshold=%.1f sustain=%.2f rearm=%.1f '
