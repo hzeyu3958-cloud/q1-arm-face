@@ -6,3 +6,13 @@ __pycache__/
 *.bak_*
 .DS_Store
 Thumbs.db
+
+/DELIVERY_PHASE1*.md
+/tests/
+/arm_look/collect.py
+/arm_look/replay.py
+/arm_look/repro_*.py
+/arm_look/README.md
+/mouth_talk/README.md
+*.jsonl
+.pytest_cache/

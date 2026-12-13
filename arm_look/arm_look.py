@@ -1,63 +1,5 @@
 #!/usr/bin/env python3
-"""抬手 → 毛眉奇"看向人"联动（跑在 RDK X5 上）。
-
-信号流（Q1 侧全程只读）：
-  Q1 上报 /upper_body_joint_states
-    → joint-web 服务（custom/joint_web，已部署）缓存为 /api/joints
-    → 本脚本 0.1s 轮询，检测"哪边的手被抬起"
-    → 调 curious_look.sh <left|right> 执行整段编排：
-      转向被抬起那侧 + 抬头20° + 四眉全抬 → 好奇眉 → 嘴开合6次(同侧耳朵甩4~5下) → 满5s回中。
-      （增量帧写法：每帧只改要动的通道，头转过去后不会被后续眉毛/嘴巴带回正）
-      回中后保持静止，不再自动播待机表情（idle_face.sh 仍可手动或网页单独跑）。
-      甩耳（2026-12-07 新增）：抬左手甩左耳(通道5)、抬右手甩右耳(通道24)，
-      ±20°、每次随机 4~5 下，与嘴开合共用同一帧下发 → 动作总长仍 5.6s，
-      检测/回差/冷却参数全部沿用，不需要重新调。EAR_FLAPS=0 可单独关掉甩耳。
-
-方向推断：无相机，按"抬左手看向左、抬右手看向右"。
-若实际转头方向反了，用 --flip-pan 一键翻转。
-
-用法：
-  python3 arm_look.py                  # 正式运行（需 joint-web 与 servo-web 在跑）
-  python3 arm_look.py --dry-run        # 只检测打印，不动舵机（同时对照 compat/strict）
-  python3 arm_look.py --test-look left # 单独执行一次整段动作（标定/验证用）
-  python3 arm_look.py --threshold 25   # 触发阈值（度），走路摆臂误触发就调大
-  python3 arm_look.py --hold-file /tmp/hold.jsonl   # 接入外力牵手证据（严格模式）
-
-检测逻辑（2026-12-06 二次加固：消除"同一次拉手反复摇头"）：
-  - 启动后采集 2 秒关节帧取中位数作"自然下垂"基线（门槛：roll<20/pitch<15/yaw<10）；
-  - 某侧肩 pitch/roll 偏离基线 > threshold(默认15°) 且持续 sustain(0.4s) → 触发该侧；
-  - 回差：触发 15° / 回位 rearm 8°，中间 7° 死区，手小幅晃动不会反复触发
-    （实测静止噪声仅 0.6°/2.5°，真拉手 34–67°；旧版 threshold=rearm=8 无回差）；
-  - 回位须连续稳定 rearm_hold(1.5s) 都低于 rearm 才重新武装，瞬间掠过不算；
-  - 静默期 cooldown(3s) 从"动作真正结束"算起（notify_done），不是从触发时算起
-    —— 动作本身约 5.6s，旧版 2s 冷却被动作吞掉，结束第一帧就再触发；
-  - 脏基线自愈：触发后持续 recalib_after 秒回不到基线附近、且当前姿势自然下垂
-    → 自动重新校准（2026-12-06 事故：被扶着的手臂骗过旧 30° 门槛污染基线，
-    真垂下后偏离 21.6° 永远 >rearm 8°，卡死在未武装态，只能重启）；
-  - 数据陈旧（帧龄 > 1s）不触发；动作执行中不喂检测器，不重复触发。
-
-已知局限：Q1 走路时手臂大幅摆动仍可能误触发，可调大 --threshold / --sustain。
-
-第一阶段（2026-12-13）触发判断：
-  - 默认 strict：必须同时有「同侧角度候选（阈值+持续）」和「新鲜连续的外力
-    牵手证据」（--hold-file 只读桥）才触发一次；没证据一律静默。
-    --compat-angle 可回退旧角度判定，但仍可能误触发，禁止自动降级。
-  - 帧去重/断流：相同 frames、帧号回退、帧龄>1s、间隔>0.6s、关键关节缺失或
-    NaN 都中断连续计时，恢复后重新积累（断流时间不算）。
-  - 说话屏蔽：默认读 mouth_talk /status（短超时 0.3s）。说话开始清候选；
-    说完时手还举着要等该侧稳定回位；tts_samples=0、服务重启、字段非法一律
-    按未知处理并阻断（0 样本 ≠ 安静）。
-  - 自主动作屏蔽：ActionGate 提供 start/running/end/ack；已知 3001/3004/
-    3012–3014。动作发起端不在本仓库，未接通时严格模式本来就静默。
-  - 牵手证据三态：held / released / unknown。信号消失算未知、**不算松手**；
-    锁定后必须看到明确的 release（或来源持续的 holding=false）才可能解锁。
-    --hold-file 每行可带 t（来源墙钟秒）与 seq；首次打开会跳过文件里已有的
-    内容（历史/积压不算新证据），过期/超前/重复/乱序一律丢弃。
-  - 已锁定后不换边、不重复；短暂掉线/牵引减小不算松手；确认回位+冷却后才
-    允许下一轮。
-  - 表情执行期间继续观察与记录，但不排队、不补播。
-本脚本不打开串口、不 import rclpy、不向 Q1 发布任何话题或调用任何服务。
-"""
+"""结合肩部角度、语音状态和外部牵手信号，触发同侧头部表情。"""
 import argparse
 import json
 import os
@@ -142,7 +84,7 @@ def _bye(signum, frame):
     raise SystemExit(0)
 
 
-# 自然下垂门槛、SIDE_JOINTS、旧 LiftDetector 已移入 guard.py（2026-12-13 第一阶段）。
+
 
 
 
@@ -612,7 +554,7 @@ def main(argv=None):
     recorder = None
     if a.record:
         try:
-            from collect import Recorder
+            from recorder import Recorder
             recorder = Recorder(a.record)
         except Exception as e:
             print('%s RECORD_DISABLED %s' % (ts(), e), flush=True)
