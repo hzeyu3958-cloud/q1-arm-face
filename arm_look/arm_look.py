@@ -20,7 +20,6 @@ SPEECH_URL = 'http://127.0.0.1:8083/status'
 # 所以肩关节给出的「哪只手」就是人的方位，不需要相机。
 # 幅度取到软限位边界（S16 50/130 = ±40°），保证肉眼看得出来。
 LOOK_SCRIPT = 'curious_look.sh'   # 整段时序由它负责（增量帧，头会保持朝向）
-LOOK_TOTAL_S = 5.6                # 转向+四眉+好奇+嘴6次+满5s回中，实测 5.6s
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 # 触发守卫在 guard.py（纯逻辑、无 I/O）：帧新鲜度与去重、说话/自主动作屏蔽、
 # 外力牵手证据、严格/兼容两套检测器。按文件路径注入 sys.path，保证直接运行与
@@ -65,7 +64,7 @@ def run_look(side, flip=False, dry=False, log=print, hold=0.0,
         return True
     try:
         r = subprocess.run(['bash', path, s], capture_output=True,
-                           text=True, timeout=30)
+                           text=True, timeout=45)
     except Exception as e:
         log('%s LOOK_FAIL %s %s' % (ts(), s, e))
         return False
@@ -532,7 +531,7 @@ def main(argv=None):
                         '容差内的超前样本按到达时间记，不延长有效期）')
     # ---- 运行 ----
     p.add_argument('--hold', type=float, default=0.0,
-                   help='整段做完后额外停留秒数（脚本内部已满5s才回中）')
+                   help='整段做完后额外停留秒数（完整表情约 12 秒）')
     p.add_argument('--flip-pan', action='store_true')
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--test-look', choices=['left', 'right'])
@@ -543,6 +542,8 @@ def main(argv=None):
                    help='（已废弃，保留兼容）现在默认回中就静止，不播待机表情')
     a = p.parse_args(argv)
 
+    if not a.dry_run and os.environ.get("NECK_CENTERED") != "1":
+        p.error("请先确认颈部两轴静止在 90° 且无其他控制源，再设置 NECK_CENTERED=1。只看判定请使用 --dry-run。")
     if a.test_look:
         ok = run_look(a.test_look, a.flip_pan, a.dry_run, hold=a.hold)
         return 0 if ok else 1

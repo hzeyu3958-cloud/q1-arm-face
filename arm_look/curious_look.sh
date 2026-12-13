@@ -1,9 +1,5 @@
 #!/bin/bash
-# 被抬起哪侧手臂，就转向那侧 + 抬头20° + 四眉全抬 -> 好奇眉 -> 嘴开合6次(同侧耳朵甩4~5下) -> 5s后回中。
-#
-# 帧写法参考已验证的八通道增量脚本：每帧只给要改的通道，其余沿用上段目标，
-# 所以头转过去之后会一直保持，不会被后续眉毛/嘴巴动作带回去。
-#
+# 颈部从已确认的中位开始，分段加速、减速，保持表情后沿原轨迹回中。
 # 用法: ./curious_look.sh left|right
 #       DRY=1 ./curious_look.sh left     # 只打印帧，不开串口、不动舵机
 #
@@ -29,41 +25,44 @@ API=${API:-http://127.0.0.1:8080}
 OWNER=${OWNER:-arm-look}
 CURL_MAX=${CURL_MAX:-3}
 
-# 舵机是先加速后减速的梯形曲线：给的时间必须够走完整个行程，
-# 否则没到位就被下一帧接管，看起来只是轻微抽动而不是真的开合。
-# 参考：耳朵 30° 行程用 180ms；嘴巴 70° 行程要按比例放大。
-POSE_MS=${POSE_MS:-700}    # 颈部转 40° + 四眉满行程
-BROW_MS=${BROW_MS:-350}    # 眉毛换形（60~90° 行程）
-MOUTH_MS=${MOUTH_MS:-300}  # 嘴开/合单程 50° 行程（与耳朵 30°/180ms 同速率）
-GUARD_MS=${GUARD_MS:-20}   # 每段衔接余量
-HOLD_TOTAL_MS=${HOLD_TOTAL_MS:-5000}   # 回中前的最短总时长
-
-# 耳朵甩动（2026-12-07 新增）：与嘴开合共用同一帧下发，不额外占用时间，
-# 动作总长仍约 5.6s，所以 arm_look 的冷却/回差参数都不用重调。
-# 只甩被抬起那一侧的耳朵；默认每次随机 4~5 下，EAR_FLAPS=0 可关掉。
-# 摆幅可调（2026-12-07 二改）：原来只有 ±20°，幅度太小，肉眼看不明显。
-# 耳朵舵机文档量程 0~180（ddc2026-robot/README.md 通道表），
-# 脚本里 70~130 / 50~110 只是保守软限位，不是机械死点，所以可以放大。
-# EAR_SWING=单侧摆幅角度，默认 40°（左 110->150，右 70->30）。
-# 单程时间沿用 MOUTH_MS=300（与嘴开合同帧），40°/300ms 观感清楚且不冲。
+# 每步水平 2°、俯仰 1°。按 20 ms 的整倍数规划，时长只允许加长。
+# 前半段逐步缩短，后半段镜像，构成离散 S 形位置曲线。
+RAMP_MS=(400 280 200 160 140 120 100 100 80 80)
+POSE_MS=${POSE_MS:-3320}
+BROW_MS=${BROW_MS:-350}
+MOUTH_MS=${MOUTH_MS:-300}
+GUARD_MS=${GUARD_MS:-20}
+HOLD_TOTAL_MS=${HOLD_TOTAL_MS:-5000}
 EAR_SWING=${EAR_SWING:-40}
-if ((EAR_SWING < 0 || EAR_SWING > 60)); then
-    printf '[ERROR] EAR_SWING 需在 0..60\n' >&2
-    exit 2
-fi
 EAR_FLAPS=${EAR_FLAPS:-$((4 + RANDOM % 2))}
-if ((EAR_FLAPS < 0 || EAR_FLAPS > 6)); then
-    printf '[ERROR] EAR_FLAPS 需在 0..6（不能多于嘴开合次数）\n' >&2
-    exit 2
-fi
+check_range() {
+    local key=$1 lo=$2 hi=$3
+    if [[ ! ${!key} =~ ^(0|[1-9][0-9]{0,4})$ ]] || (( ${!key} < lo || ${!key} > hi )); then
+        printf '[ERROR] %s 需为 %d..%d 的整数\n' "$key" "$lo" "$hi" >&2
+        exit 2
+    fi
+}
+check_range EAR_SWING 0 60
+check_range EAR_FLAPS 0 6
+check_range POSE_MS 1 6000
+check_range BROW_MS 350 1000
+check_range MOUTH_MS 300 600
+check_range GUARD_MS 20 100
+check_range HOLD_TOTAL_MS 0 6000
+check_range DRY 0 1
+NECK_PREVIEW=${NECK_PREVIEW:-0}
+check_range NECK_PREVIEW 0 1
+STEPS=20
+if ((NECK_PREVIEW)); then STEPS=4; fi
+if ((POSE_MS < 3320)); then POSE_MS=3320; fi
+if [[ $TRANSPORT != http && $TRANSPORT != serial ]]; then exit 2; fi
 
 case "$SIDE" in
-    left)  PAN=130; EAR=E; EAR_REST=110; EAR_OUT=$((110 + EAR_SWING)); EAR_CN=左 ;;  # P 大 = 左转
-    right) PAN=50;  EAR=X; EAR_REST=70;  EAR_OUT=$((70 - EAR_SWING));  EAR_CN=右 ;;  # P 小 = 右转
+    left)  PAN=130; EAR=E; EAR_REST=110; EAR_OUT=$((110 + EAR_SWING)); ;;  # P 大 = 左转
+    right) PAN=50;  EAR=X; EAR_REST=70;  EAR_OUT=$((70 - EAR_SWING));  ;;  # P 小 = 右转
     *) printf '[ERROR] 用法: %s left|right\n' "$0" >&2; exit 2 ;;
 esac
 
-CHANNELS=(H P E X G F S W M)
 declare -A TARGET=(
     [H]=90 [P]=90 [E]=110 [X]=70
     [G]=100 [F]=100 [S]=100 [W]=100 [M]=135
@@ -76,13 +75,40 @@ declare -A LIMITS=(
 # 字母通道 -> servo-web 的舵机号（与 servo_web.py 的 JOINTS/NAMES 一致）
 declare -A SID=([H]=8 [P]=16 [E]=5 [X]=24 [G]=7 [F]=6 [S]=19 [W]=23 [M]=13)
 
+# 轨迹从静止出发，分别校验每段的平均角速度和相邻段的速度变化。
+# 校验含起止零速。时间单位 ms，速度单位 0.001°/s。
+plan_neck() {
+    local i j ms v prev=0 delta
+    NECK_MS=()
+    for ((i=0; i<STEPS; i++)); do
+        j=$((i < STEPS/2 ? i : STEPS-1-i))
+        ms=$(((RAMP_MS[j] * POSE_MS + 3320*20 - 1) / (3320*20) * 20))
+        v=$((2000000 / ms))
+        delta=$((v - prev))
+        if ((v > 25000 || delta > 80 * ms || delta < -80 * ms)); then
+            echo '[ERROR] 颈部指令超速或相邻段速度变化过大' >&2
+            exit 2
+        fi
+        NECK_MS+=("$ms")
+        prev=$v
+    done
+    if ((prev > 80 * ms)); then exit 2; fi
+}
+
+plan_neck
 ELAPSED_MS=0
 HOLD_APPLIED=0
-# 头部独占窗口：覆盖整段编排 + 回中 + 余量，服务端上限 8000ms
-HOLD_MS=$((HOLD_TOTAL_MS + POSE_MS + 500))
-if ((HOLD_MS > 8000)); then HOLD_MS=8000; fi
-
+# 当前接口没有角度反馈。只接受已确认的静止中位，异常退出保留互斥目录。
+NECK_LOCK=/tmp/q1-arm-look-in-progress
 if [[ $DRY != 1 ]]; then
+    if [[ ${NECK_CENTERED:-0} != 1 ]]; then
+        echo '[ERROR] 请确认颈部两轴静止在 90° 且无其他控制源，再设置 NECK_CENTERED=1' >&2
+        exit 2
+    fi
+    if ! mkdir "$NECK_LOCK" 2>/dev/null; then
+        echo "[ERROR] 已有动作运行或上次未回中，请检查 $NECK_LOCK" >&2
+        exit 2
+    fi
     if [[ $TRANSPORT == serial ]]; then
         stty -F "$PORT" 9600 raw cs8 -parenb -cstopb \
             -crtscts -ixon -ixoff clocal -echo
@@ -93,20 +119,21 @@ if [[ $DRY != 1 ]]; then
     fi
 fi
 
-# 无论正常结束还是中途报错，都把头部交还给追视，不用等窗口超时
+# 完整回中后主动释放。
 release_head() {
     if [[ $DRY != 1 && $TRANSPORT != serial && $HOLD_APPLIED == 1 ]]; then
-        curl -sS -m "$CURL_MAX" -o /dev/null -X POST "$API/api/release" 2>/dev/null || true
+        curl -q -sS -m "$CURL_MAX" -o /dev/null -X POST "$API/api/release" 2>/dev/null || true
     fi
 }
 
-trap 'release_head; printf "\n[停止] 不再发送新目标。\n"; exit 130' INT
-trap release_head EXIT
+trap 'printf "\n[停止] 不再发送新目标。\n"; exit 130' INT TERM HUP
+# 若中途失败，保留目录，头部独占窗口自行到期，避免立即触发其他动作。
 
 # move 时长 通道:角度 ...  其余通道沿用上段目标
 move() {
     local ms=$1 item channel angle bounds low high pulse frame wait_ms delay
     local targets body resp
+    local -a changed=()
     shift
 
     for item in "$@"; do
@@ -122,11 +149,12 @@ move() {
             printf '[ERROR] %s 超出标定范围 %d-%d\n' "$item" "$low" "$high" >&2
             return 1
         fi
+        changed+=("$channel")
         TARGET[$channel]=$angle
     done
 
     printf -v frame '!M,%04d' "$ms"
-    for channel in "${CHANNELS[@]}"; do
+    for channel in "${changed[@]}"; do
         pulse=$((1400 + (TARGET[$channel] - 90) * 10))
         printf -v frame '%s,%s%04d' "$frame" "$channel" "$pulse"
     done
@@ -136,16 +164,13 @@ move() {
             printf '%s\n' "$frame" >&3
         else
             targets=''
-            for channel in "${CHANNELS[@]}"; do
+            for channel in "${changed[@]}"; do
                 targets+="${targets:+,}\"${SID[$channel]}\":${TARGET[$channel]}"
             done
             body="{\"duration\":$ms,\"owner\":\"$OWNER\",\"targets\":{$targets}"
-            # 只在第一帧申请独占窗口，后续帧不续期，避免窗口被无限拖长
-            if ((HOLD_APPLIED == 0)); then
-                body+=",\"hold_ms\":$HOLD_MS"
-            fi
-            body+='}'
-            resp=$(curl -sS -m "$CURL_MAX" -o /dev/null -w '%{http_code}' \
+            # 每帧续约，避免编排超过单次 8 秒上限时追视抢占。结束时主动释放。
+            body+=',"hold_ms":8000}'
+            resp=$(curl -q -sS -m "$CURL_MAX" -o /dev/null -w '%{http_code}' \
                 -H 'Content-Type: application/json' -X POST --data "$body" \
                 "$API/api/frame" 2>/dev/null || echo 000)
             if [[ $resp != 200 ]]; then
@@ -157,7 +182,7 @@ move() {
     fi
     printf '[TX] %s\n' "$frame"
 
-    # 固件按 20ms 一帧取整
+    # 按 20 ms 向上取整并预留间隔，不追赶延迟帧。
     wait_ms=$((((ms + 19) / 20) * 20 + GUARD_MS))
     ELAPSED_MS=$((ELAPSED_MS + wait_ms))
     if [[ $DRY != 1 ]]; then
@@ -166,37 +191,64 @@ move() {
     fi
 }
 
-printf '[动作] 转向%s + 抬头20 + 四眉全抬 -> 好奇 -> 嘴开合6次(%s耳甩%d下) -> 回中\n' \
-    "$SIDE" "$EAR_CN" "$EAR_FLAPS"
+neck_pose() {
+    local direction=$1 i n pan tilt g f s w
+    for ((i=0; i<STEPS; i++)); do
+        if [[ $direction == out ]]; then
+            n=$((i+1))
+            g=$((100 - (70*n+10)/20)); s=$g
+            f=$((100 + 2*n)); w=$f
+        else
+            n=$((STEPS-1-i))
+            g=$((100 - (45*n+10)/20)); s=$((100 + (45*n+10)/20))
+            f=$((100 - n)); w=$((100 + (10*n+10)/20))
+        fi
+        pan=$((90 + (PAN-90)*n/20))
+        tilt=$((90+n))
+        if ((NECK_PREVIEW)); then
+            move "${NECK_MS[i]}" P:$pan H:$tilt
+        else
+            move "${NECK_MS[i]}" P:$pan H:$tilt G:$g F:$f S:$s W:$w
+        fi
+    done
+}
 
-# 1) 转向被抬起那侧，抬头 20°(H=110 上限)，四个眉毛一起抬到最高
-#    外眉抬最高=30(下限)，内眉抬最高=140(上限)
-move "$POSE_MS" P:$PAN H:110 G:30 F:140 S:30 W:140 E:110 X:70
+neck_pose out
+if ((NECK_PREVIEW == 0)); then
+    # 2) 好奇表情：左外眉高、左内眉居中偏下；右外眉下、右内眉居中偏上
+    #    外眉小=高 -> G:55；内眉大=高 -> F:80(偏下)
+    #    右外眉大=下 -> S:145；右内眉 W:110(居中偏上)
+    move "$BROW_MS" G:55 F:80 S:145 W:110
 
-# 2) 好奇表情：左外眉高、左内眉居中偏下；右外眉下、右内眉居中偏上
-#    外眉小=高 -> G:55；内眉大=高 -> F:80(偏下)
-#    右外眉大=下 -> S:145；右内眉 W:110(居中偏上)
-move "$BROW_MS" G:55 F:80 S:145 W:110
+    # 3) 嘴巴开合 6 次（闭=135，开=85；走 50° 行程，留够加减速时间）
+    #    前 EAR_FLAPS 次同时甩被抬起那侧的耳朵：同一帧一起下发，两只舵机并行运动，
+    #    所以不额外加时间；剩下的次数只动嘴。另一侧耳朵全程保持静止位。
+    for ((i = 0; i < 6; i++)); do
+        if ((i < EAR_FLAPS)); then
+            move "$MOUTH_MS" M:85 "$EAR:$EAR_OUT"
+            move "$MOUTH_MS" M:135 "$EAR:$EAR_REST"
+        else
+            move "$MOUTH_MS" M:85
+            move "$MOUTH_MS" M:135
+        fi
+    done
 
-# 3) 嘴巴开合 6 次（闭=135，开=85；走 50° 行程，留够加减速时间）
-#    前 EAR_FLAPS 次同时甩被抬起那侧的耳朵：同一帧一起下发，两只舵机并行运动，
-#    所以不额外加时间；剩下的次数只动嘴。另一侧耳朵全程保持静止位。
-for ((i = 0; i < 6; i++)); do
-    if ((i < EAR_FLAPS)); then
-        move "$MOUTH_MS" M:85 "$EAR:$EAR_OUT"
-        move "$MOUTH_MS" M:135 "$EAR:$EAR_REST"
-    else
-        move "$MOUTH_MS" M:85
-        move "$MOUTH_MS" M:135
+    # 4) 保持到最短时长后，颈部和眉毛分段回中
+    if ((ELAPSED_MS < HOLD_TOTAL_MS)); then
+        pad=$((HOLD_TOTAL_MS - ELAPSED_MS))
+        printf '[保持] 还需 %d ms\n' "$pad"
+        sleep_ms=$((pad + GUARD_MS))
+        if [[ $DRY != 1 ]]; then
+            printf -v delay '%d.%03d' "$((sleep_ms/1000))" "$((sleep_ms%1000))"
+            sleep "$delay"
+        fi
+        ELAPSED_MS=$((ELAPSED_MS + sleep_ms))
     fi
-done
 
-# 4) 补足到 5s，然后头回中、表情复位
-if ((ELAPSED_MS < HOLD_TOTAL_MS)); then
-    pad=$((HOLD_TOTAL_MS - ELAPSED_MS))
-    printf '[保持] 还需 %d ms 到 5s\n' "$pad"
-    move "$pad" M:135
 fi
-
-move "$POSE_MS" H:90 P:90 G:100 F:100 S:100 W:100 E:110 X:70 M:135
-printf '[完成] 总时长约 %d ms，已回中\n' "$ELAPSED_MS"
+neck_pose back
+if [[ $DRY != 1 ]]; then
+    release_head
+    rmdir "$NECK_LOCK"
+fi
+printf '[完成] 计划时长约 %d ms，末帧目标为中位\n' "$ELAPSED_MS"

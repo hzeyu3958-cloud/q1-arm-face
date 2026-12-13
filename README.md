@@ -10,6 +10,19 @@ RDK X5、Python 3.10、Bash、curl、ROS 2 Humble。板端需已有以下服务�
 - `joint-web` 在 8082 提供 `/api/joints`，返回 `frames`、`age_s` 和含 `name`、`deg` 的 `joints` 数组。
 - 嘴形服务订阅 `/interaction/tts_status`，需要 `aimdk_msgs/msg/TtsStatus`。SDK 缺少该类型时需预先安装匹配的 `tts_msgs_ws`。路径可通过 `SDK_SETUP`、`OVERLAY_SETUP` 指定。
 
+## 先检查颈部动作
+
+在仓库根目录执行。第一条只打印计划帧，不连接硬件。第二条会实际转头，**仅在确认颈部两轴均静止在 90°、机械行程无阻挡、追视和其他头部控制程序未运行时执行**。小幅预览仅转 8°、抬头 4° 后回中，换成 `right` 可检查另一侧。
+
+```bash
+DRY=1 bash arm_look/curious_look.sh left
+NECK_CENTERED=1 NECK_PREVIEW=1 bash arm_look/curious_look.sh left
+```
+
+完整转头和回中各分 20 步，每步水平 2°、俯仰 1°，首尾各 400 ms，中间最快 80 ms。单程含间隔约 3.72 秒，整段约 12 秒。水平分段平均指令速度最高 25°/s，相邻段速度变化按 80°/s² 限制，俯仰为一半。旧的 `POSE_MS=700` 会自动延长到 3320 ms。此缓动仅用于牵手转头，独立待机和说话嘴形不变。
+
+`NECK_CENTERED=1` 是人工确认，程序无法读取实际角度、电流或温度。实机速度取决于控制板和负载。出现卡滞、抖动、异响或异常发热时立即停止并断开舵机供电。中途失败会保留锁，防止从未知姿态重试。排除故障、确认没有动作进程且两轴已静止回中后，才可执行 `rmdir /tmp/q1-arm-look-in-progress`。
+
 ## 启动
 
 在仓库根目录执行。已运行嘴形服务时跳过第一步，避免重复启动。
@@ -21,7 +34,7 @@ bash mouth_talk/start.sh --port 8083 --active --states 2,3 --grace 0.4 --step 22
 
 ```bash
 # 终端 2，双臂自然下垂约 3 秒完成校准
-bash arm_look/start.sh --hold-file /tmp/hold.jsonl
+NECK_CENTERED=1 bash arm_look/start.sh --hold-file /tmp/hold.jsonl
 ```
 
 **牵手信号由外部程序提供，仓库不含信号源。** 缺少牵手数据或语音状态未知时，默认不会转头。只看判定、不驱动头部时，在第二条命令末尾加 `--dry-run`。
