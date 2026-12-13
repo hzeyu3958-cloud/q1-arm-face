@@ -13,7 +13,16 @@
 
     python3 arm_look/collect.py --out run_20261213.jsonl --duration 120
     python3 arm_look/collect.py --out run.jsonl --ros          # 额外订阅动作候选
+    python3 arm_look/collect.py --out run.jsonl --ros-get-mc-action   # 只读轮询 GetMcAction
     python3 arm_look/collect.py --out run.jsonl --duration 0   # 0=一直采到 Ctrl-C
+
+``--ros-get-mc-action`` 只读轮询 ``/aimdk_5Fmsgs/srv/GetMcAction``（``req.request =
+CommonRequest()``），把 ``status.value`` / ``current_action.value`` / ``action_desc``
+写进 ``kind=action`` 记录；它**不接入**动作屏蔽，只作为候选信号取证。
+
+记录格式（主程序 ``--record`` 与本工具共用）：帧是 ``kind=frame``，牵手证据是
+``kind=hold`` / ``kind=hold_release``（带 ``seq`` 来源序号）。回放只读这两类原始
+事件，``frame`` 里的 ``hold.confirmed`` / ``decision`` 是判定结果，不参与识别。
 
 采集时在终端逐行输入人工标记（**只用于事后评分，不作为识别输入**）::
 
@@ -53,7 +62,11 @@ def ts():
 
 
 class Recorder(object):
-    """单文件 JSONL 追加写入；每行一个对象，写完立即 flush。"""
+    """单文件 JSONL 追加写入；每行一个对象，写完立即 flush。
+
+    主循环 / 状态轮询 / 牵手文件桥 / ROS 回调会同时写，所以写操作加锁，
+    避免两行粘在一起或时间戳与内容错位。
+    """
 
     def __init__(self, path):
         d = os.path.dirname(os.path.abspath(path))
@@ -62,14 +75,17 @@ class Recorder(object):
         self.path = path
         self.f = open(path, 'a', encoding='utf-8')
         self.n = 0
+        self._lock = threading.Lock()
 
     def write(self, obj):
         obj.setdefault('t_wall', round(time.time(), 3))
         obj.setdefault('t_mono', round(time.monotonic(), 4))
         obj.setdefault('ts', ts())
-        self.f.write(_JSON(obj) + '\n')
-        self.f.flush()
-        self.n += 1
+        line = _JSON(obj) + '\n'
+        with self._lock:
+            self.f.write(line)
+            self.f.flush()
+            self.n += 1
 
     def close(self):
         try:
@@ -145,12 +161,17 @@ class MarkerReader(threading.Thread):
 
 
 # --------------------------------------------------------------- ROS 候选
-def _extract_action_fields(msg):
+def _extract_action_fields(obj):
     """防御式提取动作候选字段，字段名以现场核实为准。
 
-    历史类型 ``aimdk_msgs/msg/McCommonState``；GetMcAction 的
-    ``info.current_action.value`` / ``action_desc`` / ``status.value`` /
-    ``source`` 作为候选，缺失一律返回 None，不猜。
+    同时适用于两种结构：
+
+    * 话题 ``/aima/mc/common/state``（历史类型 ``aimdk_msgs/msg/McCommonState``），
+      消息里有 ``info``；
+    * 服务 ``/aimdk_5Fmsgs/srv/GetMcAction`` 的响应，本身就是 ``info``。
+
+    字段：``current_action.value`` / ``action_desc`` / ``status.value`` /
+    ``source``（实际可能不存在，取不到就是 None，不猜）。
     """
     def g(obj, *names):
         for n in names:
@@ -159,16 +180,16 @@ def _extract_action_fields(msg):
                 return v
         return None
 
-    info = g(msg, 'info')
-    cur = g(info, 'current_action') if info is not None else None
+    info = g(obj, 'info') or obj
+    cur = g(info, 'current_action')
     value = g(cur, 'value', 'id', 'action_id') if cur is not None else None
     if value is not None and hasattr(value, 'value'):
         value = value.value
     desc = g(cur, 'action_desc', 'desc') if cur is not None else None
-    status = g(msg, 'status', 'state')
+    status = g(info, 'status', 'state')
     if status is not None and hasattr(status, 'value'):
         status = status.value
-    source = g(msg, 'source', 'source_type')
+    source = g(info, 'source', 'source_type')
     if source is not None and hasattr(source, 'value'):
         source = source.value
     return value, desc, status, source
@@ -245,6 +266,108 @@ class RosCandidateSpy(threading.Thread):
             self._log('[collect] ROS 订阅失败：%s' % e)
 
 
+class RosMcActionProbe(threading.Thread):
+    """只读轮询 ``GetMcAction`` 服务（不切模式、不下发动作）。
+
+    板端 SDK 已验证的结构：``GetMcAction.Request().request = CommonRequest()``，
+    响应 ``info.current_action.value`` / ``info.action_desc`` / ``info.status.value``。
+    本类只记录观察到的字段，**不**回写到 ActionGate——动作起止语义未核实前
+    不把候选信号当成屏蔽依据。字段缺失时记 ``available=false``。
+    """
+
+    def __init__(self, recorder, stop_event,
+                 service='/aimdk_5Fmsgs/srv/GetMcAction', period=1.0,
+                 timeout=1.0, log=print):
+        threading.Thread.__init__(self, daemon=True)
+        self.recorder = recorder
+        self.stop_event = stop_event
+        self.service = service
+        self.period = max(0.1, float(period))
+        self.timeout = max(0.1, float(timeout))
+        self._log = log
+        self.available = False
+        self.reason = ''
+
+    def _signal(self, ok, reason):
+        self.available = ok
+        self.reason = reason
+        self.recorder.write({'kind': 'signal', 'name': 'mc_action_service',
+                             'available': bool(ok), 'reason': reason,
+                             'service': self.service})
+        self._log('[collect] %s %s' % (
+            self.service, '可用' if ok else '不可用：%s' % reason))
+
+    def run(self):
+        try:
+            import rclpy
+            from rclpy.node import Node
+            from aimdk_msgs.srv import GetMcAction
+        except Exception as e:
+            self._signal(False, 'import_failed: %s' % e)
+            return
+        try:
+            from aimdk_msgs.msg import CommonRequest
+        except Exception:
+            CommonRequest = None
+        node = None
+        try:
+            rclpy.init(args=None)
+            node = Node('arm_look_collect_mcaction')
+            cli = node.create_client(GetMcAction, self.service)
+            if not cli.wait_for_service(timeout_sec=2.0):
+                self._signal(False, 'service_unavailable')
+                return
+            self._signal(True, 'ok')
+            while not self.stop_event.is_set():
+                req = GetMcAction.Request()
+                if CommonRequest is not None:
+                    try:
+                        req.request = CommonRequest()
+                        req.request.header.stamp = (
+                            node.get_clock().now().to_msg())
+                    except Exception:
+                        pass
+                fut = cli.call_async(req)
+                deadline = time.monotonic() + self.timeout
+                while not fut.done() and time.monotonic() < deadline:
+                    rclpy.spin_once(node, timeout_sec=0.02)
+                if not fut.done():
+                    self.recorder.write({
+                        'kind': 'action', 'via': 'service',
+                        'available': False, 'reason': 'timeout',
+                        'service': self.service})
+                    self.stop_event.wait(self.period)
+                    continue
+                try:
+                    resp = fut.result()
+                except Exception as e:
+                    self.recorder.write({
+                        'kind': 'action', 'via': 'service',
+                        'available': False, 'reason': 'call_failed: %s' % e,
+                        'service': self.service})
+                    self.stop_event.wait(self.period)
+                    continue
+                value, desc, status, source = _extract_action_fields(resp)
+                known = value in guard.KNOWN_ACTIONS if value is not None else False
+                self.recorder.write({
+                    'kind': 'action', 'via': 'service', 'available': True,
+                    'action_id': value, 'desc': desc, 'status': status,
+                    'source': source, 'known_action': bool(known),
+                    'service': self.service,
+                    'note': '候选信号，未接入屏蔽',
+                })
+                self.stop_event.wait(self.period)
+        except Exception as e:
+            self._signal(False, 'ros_error: %s' % e)
+        finally:
+            try:
+                if node is not None:
+                    node.destroy_node()
+                rclpy.shutdown()
+            except Exception:
+                pass
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description='arm_look 只读采集（不动作）')
     p.add_argument('--out', required=True, help='输出 JSONL 路径（追加写）')
@@ -258,9 +381,21 @@ def main(argv=None):
     p.add_argument('--ros', action='store_true',
                    help='额外只读订阅 /aima/mc/common/state 动作候选')
     p.add_argument('--ros-topic', default='/aima/mc/common/state')
+    p.add_argument('--ros-get-mc-action', action='store_true',
+                   help='额外只读轮询 GetMcAction 服务（不切模式、不下发动作）')
+    p.add_argument('--mc-action-service',
+                   default='/aimdk_5Fmsgs/srv/GetMcAction')
+    p.add_argument('--mc-poll', type=float, default=1.0,
+                   help='GetMcAction 轮询间隔（秒）')
     p.add_argument('--hold-file', default=None,
-                   help='牵手证据桥（只读）：每行 left/right 或'
-                        ' {"side":"left","seq":3}；只用于采集与评分对照')
+                   help='牵手证据桥（只读）：每行 left/right/release 或'
+                        ' {"side":"left","seq":3,"t":墙钟秒}')
+    p.add_argument('--hold-max-age', type=float, default=0.6,
+                   help='来源时间比本地老多少秒算历史/积压')
+    p.add_argument('--hold-clock-skew', type=float, default=5.0,
+                   help='来源时钟最多可超前本地多少秒')
+    p.add_argument('--speech-min-samples', type=int, default=1,
+                   help='tts_samples 低于该值按未知处理（采零样本场景用 0）')
     p.add_argument('--expect', choices=['left', 'right', 'none'], default=None,
                    help='开场场景的期望判定（也可采集时用 expect 改）')
     p.add_argument('--scene', default='scene1', help='开场场景名')
@@ -279,9 +414,21 @@ def main(argv=None):
             pass
 
     rec = Recorder(a.out)
-    speech = guard.SpeechGate()
+
+    def record_hold_event(kind, side, t, seq=None, **extra):
+        """原始牵手事件（含松手）落盘：回放只认这些，不认判定结果。"""
+        rec.write({'kind': kind, 'side': side, 'seq': seq,
+                   'source': extra.get('source'),
+                   'verified': extra.get('verified'),
+                   't_mono': round(float(t), 4)})
+
+    def record_hold_skip(kind, side, seq, reason, detail):
+        rec.write({'kind': 'hold_skip', 'event_kind': kind, 'side': side,
+                   'seq': seq, 'reason': reason, 'detail': detail})
+
+    speech = guard.SpeechGate(min_tts_samples=a.speech_min_samples)
     actions = guard.ActionGate()
-    handhold = guard.HandHoldTracker()
+    handhold = guard.HandHoldTracker(on_event=record_hold_event)
     common = dict(threshold=a.threshold, sustain=a.sustain, rearm=a.rearm,
                   cooldown=a.cooldown, rearm_hold=a.rearm_hold)
     det_strict = guard.LiftDetector(mode='strict', speech=speech,
@@ -304,19 +451,38 @@ def main(argv=None):
         spy = RosCandidateSpy(rec, stop, a.ros_topic)
         spy.start()
 
+    if a.ros_get_mc_action:
+        probe = RosMcActionProbe(rec, stop, a.mc_action_service,
+                                 a.mc_poll)
+        probe.start()
+
     holder = None
     if a.hold_file:
         import arm_look  # 复用只读文件桥（不启动动作、不碰串口）
         holder = arm_look.HoldFileWatcher(
             a.hold_file, handhold,
+            max_age=a.hold_max_age, max_clock_skew=a.hold_clock_skew,
+            on_skip=record_hold_skip,
             log=lambda m: rec.write({'kind': 'log', 'msg': m}))
         holder.start()
 
     rec.write({'kind': 'meta', 'tool': 'arm_look/collect.py',
                'joints_url': a.joints_url, 'speech_url': a.speech_url,
-               'ros': bool(a.ros), 'rate': a.rate,
+               'ros': bool(a.ros),
+               'ros_get_mc_action': bool(a.ros_get_mc_action),
+               'mc_action_service': (a.mc_action_service
+                                     if a.ros_get_mc_action else None),
+               'hold_file': a.hold_file,
+               'rate': a.rate,
                'params': common,
-               'note': '只读采集；人工标记仅用于事后评分'})
+               'hold_params': {'min_samples': handhold.min_samples,
+                               'window': handhold.window,
+                               'max_sample_age': handhold.max_sample_age,
+                               'release_grace': handhold.release_grace,
+                               'max_age': a.hold_max_age,
+                               'clock_skew': a.hold_clock_skew},
+               'note': '只读采集；人工标记仅用于事后评分；回放只认 kind=hold/'
+                       'hold_release 原始事件'})
 
     poller = threading.Thread(
         target=_status_loop, args=(a.speech_url, speech, a.status_interval,
@@ -354,8 +520,11 @@ def main(argv=None):
                        'reason': speech.reason},
             'action': {'phase': actions.phase, 'id': actions.action_id,
                        'source': actions.source},
-            'hold': {'confirmed': handhold.confirmed(now),
-                     'source_connected': handhold.src_connected},
+            'hold': {'state': {'left': handhold.state('left', now),
+                               'right': handhold.state('right', now)},
+                     'confirmed': handhold.confirmed(now),
+                     'source_connected': handhold.src_connected,
+                     'note': 'decision_only_not_input'},
             'decision': {'strict': s, 'compat': c, 'reason': det_strict.reason,
                          'armed': det_strict.armed,
                          'locked': det_strict._locked,

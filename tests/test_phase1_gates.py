@@ -28,7 +28,7 @@ REST = pose()
 PULL_L = pose(roll_l=47.0, pitch_l=20.0)          # 左肩偏 34°
 PULL_R = pose(roll_r=-47.0, pitch_r=-20.0)        # 右肩偏 34°
 BOTH_L = pose(roll_l=47.0, pitch_l=20.0, roll_r=-80.0, pitch_r=-20.0)
-SILENT = {'speaking': False, 'enabled': True}
+SILENT = {'speaking': False, 'enabled': True, 'tts_samples': 20}
 
 
 class Ctx(object):
@@ -110,7 +110,7 @@ def test_speech_blocks_then_requires_release():
     c = Ctx()
     c.calibrate()
     c.tick(PULL_L, 3, hold='left')          # 0.3s 候选（未到 0.4s）
-    on = {'speaking': True, 'enabled': True}
+    on = {'speaking': True, 'enabled': True, 'tts_samples': 20}
     c.tick(PULL_L, 30, hold='left', speech=on)
     assert c.sides == [], '讲话期间不得触发'
     c.tick(PULL_L, 20, hold='left')          # 说完，手仍举着
@@ -256,7 +256,11 @@ def test_locked_side_does_not_switch_repeat_or_dropout():
     c.t += 3.0                                      # 短暂掉线
     c.tick(PULL_L, 10, hold='left')
     assert c.sides == ['left'], '掉线不算松手'
-    c.tick(REST, 25)                                # 真松手，等 1.5s 回位
+    c.tick(REST, 25)                                # 肩膀回位，但没有松手事件
+    assert c.det._locked == 'left', '没明确松手不得解锁'
+    c.hold.release('left', c.t, seq=c.seq + 1)      # 明确的松手事件
+    c.seq += 1
+    c.tick(REST, 20)
     assert c.det.armed and c.det._locked is None
     c.tick(PULL_L, 30, hold='left')                 # 冷却已过，再牵
     assert c.sides == ['left', 'left'], '确认松手+冷却后允许下一次'
@@ -268,6 +272,10 @@ def test_cooldown_after_action_still_applies():
     c.tick(PULL_L, 30, hold='left')
     c.det.notify_done(c.t)
     c.tick(REST, 20)                                # 回位并保持
+    c.hold.release('left', c.t, seq=c.seq + 1)      # 明确的松手才解锁
+    c.seq += 1
+    c.tick(REST, 1)
+    assert c.det.armed and c.det._locked is None, '回位+明确松手应解锁'
     c.tick(PULL_L, 10, hold='left')                 # 冷却中
     assert c.sides == ['left']
     c.tick(PULL_L, 20, hold='left')
@@ -314,15 +322,19 @@ def test_collect_jsonl_replay_scores_scenes(tmp_path):
     rows.append({'kind': 'marker', 't_mono': t, 'event': 'scene',
                  'value': 'left_hold', 'expect': 'left'})
     for i in range(30):
-        rows.append(_frame(t, PULL_L, 100 + i, hold='left'))
+        rows.append({'kind': 'hold', 't_mono': t, 'side': 'left',
+                     'seq': i + 1, 'source': 'file'})
+        rows.append(_frame(t, PULL_L, 100 + i))
         t = round(t + STEP, 6)
     p = os.path.join(str(tmp_path), 'run.jsonl')
     with open(p, 'w', encoding='utf-8') as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + '\n')
-    scenes, totals, _, _ = replay.replay(p, 'strict')
+    scenes, totals, _, _, holds = replay.replay(p, 'strict')
     assert totals['triggers'] == 1
-    assert totals['false_trigger_scenes'] == 0
-    assert totals['missed_scenes'] == 0
+    assert totals['false_triggers'] == 0
+    assert totals['missed_holds'] == 0
+    assert totals['hold_input'] == 'raw_events'
     by_name = {s['scene']: s for s in scenes}
     assert by_name['left_hold']['sides'] == ['left']
+    assert holds[0]['side'] == 'left' and holds[0]['verdict'] == 'ok'

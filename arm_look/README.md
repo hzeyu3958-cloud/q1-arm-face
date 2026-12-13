@@ -509,7 +509,10 @@ echo 'sunrdk!' | sudo -S systemctl restart arm-look
 
 - 说话开始 → 立即清两侧候选；讲话期间不积累；
 - 说完 → 置「等回位」：手还举着就一直不触发，直到该侧稳定回位 1.5s；
-- 状态接口超时 / `enabled=false` / 无有效样本 → 记为未知，**默认阻断**（`--allow-unknown-speech` 可放开，不推荐）。
+- 状态接口超时 / `enabled=false` / 无有效样本 → 记为未知，**默认阻断**（`--allow-unknown-speech` 可放开，不推荐）；
+- `tts_samples` 小于 `--speech-min-samples`（默认 1，即 `0` 也算）→ 记未知
+  （`no_tts_samples`）：服务刚启动、样本数为 0 时**不能**当成安静；
+  服务重启回落（样本数变少）单独计 `restarts`。
 
 ## 自主动作屏蔽
 
@@ -529,17 +532,28 @@ python3 arm_look.py --hold-file /tmp/hold.jsonl
 文件按行追加（**本程序只读，绝不写**）：
 
 ```text
-left                                   # 此刻牵的是左手
-{"side":"right","seq":42}            # 带序号，序号必须递增
-{"side":"left","valid":false}        # 显式无效样本
+left                                            # 此刻牵的是左手（纯文本只能用到达时间）
+{"side":"right","seq":42,"t":1765000000.123}  # 带序号 + 来源时间（推荐）
+{"event":"release","side":"left","seq":43}    # 明确的松手
+{"side":"left","holding":false,"seq":44}      # 同上
+{"side":"left","valid":false,"seq":45}        # 显式失效 = 未知（不是松手）
+release left                                    # 纯文本松手，两侧用 release
 ```
 
-规则：
+规则（都是本次复验修正的重点）：
 
-- 判新用**它自己的序号或时间戳**，不能用新的肩角帧给旧牵手状态续命；
+- **首次打开先跳到文件末尾**：文件里已有的行是历史/积压，不算新证据；
+  文件被截断或重建同样重新跳到末尾，并清空序号（`tracker.reset_source()`）；
+- 带 `t`（来源端墙钟秒）的行按**来源时间**判新旧：比本地老超过 `--hold-max-age`
+  → stale；比本地超前超过 `--hold-clock-skew` → 丢弃。不带 `t` 的行只能用到达时间，
+  只能排除积压、排除不了旧数据，所以正式信号源应当带 `t` 或 `seq`；
+- 序号必须严格递增，重复/乱序一律丢弃；
 - 窗口 0.8s 内同侧样本 ≥ 3 个才算「持续牵手」，**只收到一帧不算**；
 - 双侧同时有样本 → 不明，不触发；
-- 信号消失 1.5s（`--hold-grace`）才算松手，短暂丢样本不算。
+- **三态**：牵住 / 已松开 / 未知。`--hold-grace`（1.5s）内短暂丢样本仍算牵住，
+  超过就只是**未知**；未知期间不解锁、不补播，只有明确的松手事件才能解锁；
+- 时钟约定：来源端与板端同机或做过对时；进程重启时若正牵着，来源端必须重新追加
+  带新 `t` 的样本，否则记未知（未知不会解锁，不会误转头）。
 
 没有这个桥（或现场没接上）时，严格模式**永远不触发**，启动日志会明确打印：
 `STRICT_SILENT 无外力牵手证据源`。
@@ -547,8 +561,8 @@ left                                   # 此刻牵的是左手
 ## 命令
 
 ```bash
-# 离线回归（31 项：22 项旧用例 + 9 组新验收）
-python3 -m pytest tests -q
+# 离线回归（51 项：14 项旧用例 + 17 组第一阶段验收 + 20 项复验修正）
+python3 -m pytest -q tests
 
 # 只检测不动舵机；严格模式下同时打印兼容判定对照（COMPARE）
 python3 arm_look/arm_look.py --dry-run --record /tmp/arm_look_dry.jsonl
@@ -557,10 +571,15 @@ python3 arm_look/arm_look.py --dry-run --record /tmp/arm_look_dry.jsonl
 python3 arm_look/collect.py --out /tmp/run_20261213.jsonl --duration 120 \
     --hold-file /tmp/hold.jsonl --scene left_hold --expect left
 # 采集时可在终端输入：scene / expect / hold / release / note / q
+# 想同时看 Q1 自己的动作状态（只记录、不接入屏蔽）：
+#     --ros-get-mc-action --mc-poll 1.0
 
 # 离线回放评分（无 ROS、无板子）
 python3 arm_look/replay.py /tmp/run_20261213.jsonl --mode both
 python3 arm_look/replay.py /tmp/run_20261213.jsonl --mode strict --show
+
+# 复验清单的场景复现（可对任意版本跑，用于修正前后对照）
+python3 arm_look/repro_compare.py --pkg <含 arm_look/ 的旧版本目录>
 ```
 
 ## 残余风险与未验证项（如实说明）
@@ -568,11 +587,16 @@ python3 arm_look/replay.py /tmp/run_20261213.jsonl --mode strict --show
 - **外力牵手识别尚未在真机验证**：本阶段的证据桥是通用接口，现场需要把真实
   牵手信号接进 `--hold-file` 才能启用严格模式。在此之前严格模式只验证了
   「屏蔽 + 帧闸门 + 不误触发」，没有验证「该触发时能触发」。
+- 复验修正后，**未知不再等于松手**：信号断供时严格模式会一直锁住（不误转头，
+  代价是必须有人明确松手才能进入下一轮）。这是有意的取舍，不要用「信号消失」当松手。
 - 兼容模式在「无动作来源的自主挥手」场景下**会误触发**（离线用例已复现 1 次），
   所以禁止自动降级；要回退请人工加 `--compat-angle` 并知晓风险。
-- `collect.py --ros` 的 `/aima/mc/common/state`、`GetMcAction` 字段名**尚未现场核实**，
-  代码是防御式提取，取不到就记录 `available=false`，不做猜测。
-- 采集工具的人工标记只用于事后评分，不参与识别；不记录语音内容与连接凭据。
+- `collect.py --ros-get-mc-action` 只读轮询 `/aimdk_5Fmsgs/srv/GetMcAction`
+  （`req.request = CommonRequest()`），字段来自板端已跑通的 `q1_face_bridge.py`，
+  但**本轮未在真机上跑过**，取不到就记 `available=false`，不做猜测。
+- 采集工具的人工标记只用于事后评分，不参与识别；回放也**不读**判定结果字段
+  （`hold.confirmed` / `decision`），只认 `kind=hold` / `hold_release` 原始事件。
+- 不记录语音内容与连接凭据。
 
 ## 回退
 

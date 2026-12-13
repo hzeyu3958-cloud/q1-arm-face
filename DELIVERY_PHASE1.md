@@ -3,6 +3,10 @@
 日期：2026-12-13　仓库：https://github.com/hzeyu3958-cloud/q1-arm-face
 基线：`main` = `d9cf039a6ac0994e24f5c2637db82f2fe841990d`（与任务书核对一致）
 
+> 本文是 `2552fee` 那一轮交付的快照。之后的复验修正（牵手未知态、来源时间、
+> 区间评分、51 项回归）见 [DELIVERY_PHASE1_FIX.md](DELIVERY_PHASE1_FIX.md)；
+> 两处口径不同时，以修正文档为准。
+
 ## 1. 改的是哪份代码
 
 | 文件 | 变化 |

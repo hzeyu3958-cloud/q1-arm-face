@@ -158,32 +158,53 @@ class SpeechGate(object):
     未知。未知时默认按"可能正在说话"处理（阻断），因为本阶段宁可漏触。
     """
 
-    def __init__(self, max_age=1.0, block_on_unknown=True):
+    def __init__(self, max_age=1.0, block_on_unknown=True, min_tts_samples=1):
         self.max_age = float(max_age)
         self.block_on_unknown = bool(block_on_unknown)
+        self.min_tts_samples = max(0, int(min_tts_samples))
         self.speaking = None      # True / False / None(未知)
         self.enabled = None
         self.tts_samples = 0
         self.updated_at = None
         self.reason = 'no_sample'
         self.transitions = 0
+        self.restarts = 0         # tts_samples 计数器回退次数（服务重启）
+        self._peak_samples = 0
 
     def sample(self, status, now):
-        """status: dict 或 None（None=取不到）。"""
+        """status: dict 或 None（None=取不到）。
+
+        ``tts_samples`` 是判断"服务到底有没有正常工作"的依据：
+        ``enabled=true, speaking=false, tts_samples=0`` 说明还没收到过任何
+        有效语音样本（刚启动/刚重启/接口异常），一律按未知处理并阻断，
+        不能当成"安静"。
+        """
         if status is None:
             self.speaking = None
             self.reason = 'status_unavailable'
+            self.updated_at = now
             return
         if not isinstance(status, dict):
             self.speaking = None
             self.reason = 'status_invalid'
+            self.updated_at = now
             return
         en = status.get('enabled')
         self.enabled = en if isinstance(en, bool) else None
         try:
-            self.tts_samples = int(status.get('tts_samples') or 0)
+            n = int(status.get('tts_samples'))
         except (TypeError, ValueError):
-            self.tts_samples = 0
+            n = None
+        if n is None or n < 0:
+            self.speaking = None
+            self.reason = 'tts_samples_invalid'
+            self.updated_at = now
+            return
+        if n < self.tts_samples:
+            # 计数器回退 = 服务重启过：样本证据不再可信
+            self.restarts += 1
+        self.tts_samples = n
+        self._peak_samples = max(self._peak_samples, n)
         if self.enabled is False:
             self.speaking = None
             self.reason = 'service_disabled'
@@ -193,6 +214,12 @@ class SpeechGate(object):
         if not isinstance(sp, bool):
             self.speaking = None
             self.reason = 'speaking_field_invalid'
+            self.updated_at = now
+            return
+        if self.tts_samples < self.min_tts_samples:
+            # 未收到有效语音样本：既不能证明在说话，也不能证明安静
+            self.speaking = None
+            self.reason = 'no_tts_samples'
             self.updated_at = now
             return
         if sp != self.speaking:
@@ -298,18 +325,32 @@ class ActionGate(object):
 
 
 class HandHoldTracker(object):
-    """外部"实际牵手"证据。
+    """外部"实际牵手"证据，三态：``held`` / ``released`` / ``unknown``。
 
-    ``update(side, now, seq=...)``：seq 严格递增才算新样本；没有 seq 时
-    用本地单调时间戳判新（同一时刻的重复样本丢弃）。旧样本可以用新的肩角帧
-    "续命"是禁止的——本类只认自己的时间戳/序号。
+    ``update(side, now, seq=..., valid=True)``
+        有效握手样本。``seq`` 严格递增才算新样本；没有 ``seq`` 时用本地单调
+        时间戳判新（同一时刻的重复样本丢弃）。旧样本不能用新的肩角帧"续命"。
 
-    ``confirmed(now)``：窗口内同侧样本 ≥ ``min_samples``，且没有对侧样本
-    → 返回该侧；否则 None（单帧、双侧冲突、过期都算不明）。
+    ``release(side=None, now=...)``
+        明确的松手事件；``valid=False`` 的样本也走这里（来源自己说"此刻没握着"）。
+        松手锁存到该侧出现新的握手样本为止。
+
+    ``state(side, now)``
+        * ``held``    ：``release_grace`` 内还有该侧新鲜样本（短暂丢样本仍是牵住）；
+        * ``released``：见到过比握手更新的松手事件；
+        * ``unknown`` ：既没有新鲜样本也没有松手事件。**未知不等于松手**——
+          锁定期间遇到 unknown 必须保持锁定，不能用它当解锁依据。
+
+    ``confirmed(now)``：状态为 ``held``、窗口内同侧样本 ≥ ``min_samples``、
+    且没有对侧样本才返回该侧；单帧、双侧冲突、过期一律 None。
     """
 
+    HELD = 'held'
+    RELEASED = 'released'
+    UNKNOWN = 'unknown'
+
     def __init__(self, min_samples=3, window=0.8, max_sample_age=0.6,
-                 release_grace=1.5):
+                 release_grace=1.5, on_event=None):
         self.min_samples = int(min_samples)
         self.window = float(window)
         self.max_sample_age = float(max_sample_age)
@@ -317,33 +358,83 @@ class HandHoldTracker(object):
         self.samples = []          # [(t, side)]
         self.last_seq = None
         self.last_seen = {'left': None, 'right': None}
+        self.released_at = {'left': None, 'right': None}
+        self.last_release_seen = {'left': None, 'right': None}
         self.src_connected = False
-        self.counts = {'accepted': 0, 'rejected': 0, 'conflicts': 0}
+        self._on_event = on_event
+        self.counts = {'accepted': 0, 'rejected': 0, 'conflicts': 0,
+                       'releases': 0, 'resets': 0}
 
-    def update(self, side, now, seq=None, valid=True, source='event'):
-        if not valid or side not in ('left', 'right'):
-            self.counts['rejected'] += 1
-            return False
+    # -- 记录用回调：把原始证据事件原样交给采集器（不参与判定） --
+    def _emit(self, kind, side, now, seq=None, **extra):
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(kind=kind, side=side, t=now, seq=seq, **extra)
+        except Exception:
+            pass
+
+    def _seq_ok(self, seq, now):
+        """序号严格递增；没有序号时要求时间严格前进。"""
         if seq is not None:
             try:
                 seq = int(seq)
             except (TypeError, ValueError):
-                self.counts['rejected'] += 1
                 return False
             if self.last_seq is not None and seq <= self.last_seq:
-                self.counts['rejected'] += 1
                 return False
             self.last_seq = seq
-        elif self.samples and now <= self.samples[-1][0]:
+            return True
+        if self.samples and now <= self.samples[-1][0]:
+            return False
+        return True
+
+    def update(self, side, now, seq=None, valid=True, source='event'):
+        if not valid or side not in ('left', 'right'):
+            return self.release(side if side in ('left', 'right') else None,
+                                now=now, seq=seq, source=source)
+        if not self._seq_ok(seq, now):
             self.counts['rejected'] += 1
             return False
-        if source == 'event':
+        if source in ('event', 'file', 'ros'):
             self.src_connected = True
         self.samples.append((now, side))
         self.samples = [s for s in self.samples if now - s[0] <= self.window]
         self.last_seen[side] = now
+        # released_at 保留为"最后一次明确松手"的历史：新样本时间更晚就算
+        # held，两个事件之间的瞬间仍然算 released（给检测器留出解锁窗口）。
         self.counts['accepted'] += 1
+        self._emit('hold', side, now, seq, source=source)
         return True
+
+    def release(self, side=None, now=0.0, seq=None, source='event',
+                verified=True):
+        """明确的"已松手"。side=None 表示两侧都松开。"""
+        if not self._seq_ok(seq, now):
+            self.counts['rejected'] += 1
+            return False
+        sides = ('left', 'right') if side not in ('left', 'right') else (side,)
+        for s in sides:
+            self.released_at[s] = now
+            self.last_release_seen[s] = now
+        if source in ('event', 'file', 'ros'):
+            self.src_connected = True
+        self.counts['releases'] += 1
+        self._emit('hold_release',
+                   side if side in ('left', 'right') else None,
+                   now, seq, source=source, verified=bool(verified))
+        return True
+
+    def state(self, side, now):
+        seen = self.last_seen.get(side)
+        rel = self.released_at.get(side)
+        if seen is not None and (rel is None or seen > rel):
+            if now - seen <= self.release_grace:
+                return self.HELD
+            return self.UNKNOWN
+        if rel is not None:
+            return self.RELEASED
+        return self.UNKNOWN
 
     def confirmed(self, now):
         fresh = [s for s in self.samples if now - s[0] <= self.max_sample_age]
@@ -355,15 +446,27 @@ class HandHoldTracker(object):
             return None
         if len(fresh) < self.min_samples:
             return None
-        return fresh[-1][1]
+        side = fresh[-1][1]
+        return side if self.state(side, now) == self.HELD else None
 
     def still_held(self, side, now):
         """短暂丢样本不算松手：grace 内见过该侧就仍算牵着。"""
-        t = self.last_seen.get(side)
-        return t is not None and now - t <= self.release_grace
+        return self.state(side, now) == self.HELD
 
     def clear(self):
         self.samples = []
+
+    def reset_source(self):
+        """证据源重建（文件被截断/进程重启）：清序号与已见样本。
+
+        锁定状态不在这里解除——检测器仍要求明确松手才解锁。
+        """
+        self.samples = []
+        self.last_seq = None
+        self.last_seen = {'left': None, 'right': None}
+        self.released_at = {'left': None, 'right': None}
+        self.last_release_seen = {'left': None, 'right': None}
+        self.counts['resets'] += 1
 
 
 class LiftDetector(object):
@@ -428,6 +531,9 @@ class LiftDetector(object):
             'ambiguous_sides': 0,
             'rearm': 0,
             'recalib': 0,
+            'lock_hold_held': 0,
+            'lock_hold_unknown': 0,
+            'release_pending_skips': 0,
         }
 
     # ------------------------------------------------------------------ util
@@ -468,6 +574,8 @@ class LiftDetector(object):
         self._clear_candidates()
         self._low_since = {'left': None, 'right': None}
         self._action_sides = set()
+        # 动作结束时手可能还举着：两侧都要先稳定回位，才接受下一轮
+        self._pending_release = {'left': True, 'right': True}
 
     def interrupt(self, reason='external'):
         """外部断流（如关节 HTTP 请求失败）：清连续计时，不动锁定与基线。"""
@@ -497,18 +605,21 @@ class LiftDetector(object):
 
     # --------------------------------------------------------------- 屏蔽
     def _sync_speech(self, now):
-        sp = False
-        if self.speech is not None and self.speech.known(now):
-            sp = bool(self.speech.speaking)
-        if sp == self._prev_speech:
+        if self.speech is None:
             return
+        # 按"是否屏蔽"而不是"是否在说话"跟踪：说话→未知→安静 的变化都要
+        # 清候选并要求重新回位；否则状态一恢复就可能把讲话期间举着的手补播。
+        blocked = bool(self.speech.blocked(now))
+        if blocked == self._prev_speech:
+            return
+        self._prev_speech = blocked
         self._clear_candidates()
         self._pending_release = {'left': True, 'right': True}
-        if sp:
-            self._logmsg('SPEECH_ON candidates cleared')
+        if blocked:
+            self._logmsg('SPEECH_BLOCK_ON reason=%s candidates cleared'
+                         % getattr(self.speech, 'reason', 'n/a'))
         else:
             self._logmsg('SPEECH_OFF hold-release-pending (need rearm)')
-        self._prev_speech = sp
 
     def _sync_action(self, now, dev):
         if self.actions is None:
@@ -578,9 +689,13 @@ class LiftDetector(object):
             since = self._low_since[side]
             if since is None or now - since < self.rearm_hold:
                 return
-            if self.handhold is not None and self.handhold.still_held(side, now):
-                self.reason = 'still_held'
-                return
+            if self.handhold is not None:
+                st = self.handhold.state(side, now)
+                if st != HandHoldTracker.RELEASED:
+                    # held / unknown 都不能当松手：未知期间保持锁定且不补播
+                    self.stats['lock_hold_' + st] += 1
+                    self.reason = 'locked_hold_%s' % st
+                    return
             self._locked = None
             self.armed = True
             self._disarmed_since = None
@@ -639,16 +754,24 @@ class LiftDetector(object):
 
     def _compat_trigger(self, dev, now):
         side = max(dev, key=dev.get)
-        if dev[side] > self.threshold:
-            if self._above_side != side or self._above_since is None:
-                self._above_side = side
-                self._above_since = now
-                self.reason = 'candidate:%s' % side
-            elif now - self._above_since >= self.sustain:
-                return self._trigger(side, dev, now)
-        else:
+        if dev[side] <= self.threshold:
             self._clear_candidates()
             self.reason = 'below_threshold'
+            return None
+        if self._pending_release[side]:
+            # 讲话/动作刚结束但该侧还没稳定回位：不得补播（旧版漏了这个判断，
+            # 会出现"说完话立刻转头"）。另一侧的 pending 不影响本侧。
+            self._above_since = None
+            self._above_side = None
+            self.stats['release_pending_skips'] += 1
+            self.reason = 'release_pending:%s' % side
+            return None
+        if self._above_side != side or self._above_since is None:
+            self._above_side = side
+            self._above_since = now
+            self.reason = 'candidate:%s' % side
+        elif now - self._above_since >= self.sustain:
+            return self._trigger(side, dev, now)
         return None
 
     def _strict_trigger(self, dev, now):

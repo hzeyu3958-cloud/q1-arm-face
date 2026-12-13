@@ -45,11 +45,17 @@
   - 帧去重/断流：相同 frames、帧号回退、帧龄>1s、间隔>0.6s、关键关节缺失或
     NaN 都中断连续计时，恢复后重新积累（断流时间不算）。
   - 说话屏蔽：默认读 mouth_talk /status（短超时 0.3s）。说话开始清候选；
-    说完时手还举着要等该侧稳定回位；状态未知默认阻断（记原因）。
+    说完时手还举着要等该侧稳定回位；tts_samples=0、服务重启、字段非法一律
+    按未知处理并阻断（0 样本 ≠ 安静）。
   - 自主动作屏蔽：ActionGate 提供 start/running/end/ack；已知 3001/3004/
     3012–3014。动作发起端不在本仓库，未接通时严格模式本来就静默。
+  - 牵手证据三态：held / released / unknown。信号消失算未知、**不算松手**；
+    锁定后必须看到明确的 release（或来源持续的 holding=false）才可能解锁。
+    --hold-file 每行可带 t（来源墙钟秒）与 seq；首次打开会跳过文件里已有的
+    内容（历史/积压不算新证据），过期/超前/重复/乱序一律丢弃。
   - 已锁定后不换边、不重复；短暂掉线/牵引减小不算松手；确认回位+冷却后才
     允许下一轮。
+  - 表情执行期间继续观察与记录，但不排队、不补播。
 本脚本不打开串口、不 import rclpy、不向 Q1 发布任何话题或调用任何服务。
 """
 import argparse
@@ -192,62 +198,185 @@ class StatusPoller(threading.Thread):
 class HoldFileWatcher(threading.Thread):
     """外部牵手证据桥（只读文件）。
 
-    每行一个样本：``left`` / ``right``，或 ``{"side":"left","seq":12}``。
-    行里的 seq 可选；没有 seq 时用本地单调时间戳判新。文件每行只能代表
-    “此刻还牵着”，不是“曾经牵过”——旧样本不会因为新角度帧而续命。
-    本进程不向该文件写任何东西。
+    一行一个样本或事件（JSON 或纯文本）::
+
+        left
+        right
+        release                 # 明确的松手（两侧）
+        release left
+        {"side":"left","seq":12,"t":1765000000.123}
+        {"event":"release","side":"left","seq":13,"t":1765000000.456}
+        {"side":"left","holding":false,"seq":14,"t":1765000000.789}
+
+    验新规则（全部可配）：
+      * 首次打开时**跳过文件里已有的内容**——历史/积压不算新证据；
+      * 带 ``t``（来源端墙钟秒）的行按「来源时间」判新旧：比本地老超过
+        ``max_age`` → stale；比本地超前超过 ``max_clock_skew`` → clock_skew；
+      * 不带 ``t`` 的行只能用「到达时间」：能排除积压，排除不了旧数据，
+        所以正式信号源应当带 ``t`` 或 ``seq``；
+      * 文件被截断/重建 → 重新跳到末尾并 ``tracker.reset_source()`` 清序号；
+      * 序号必须严格递增，重复/乱序一律丢弃。
+
+    时钟与重启约定：来源端与板端必须同一台机器或做过对时；进程重启后文件
+    里残留的旧行会被整体跳过，因此「重启时正牵着」需要来源端在重启后重新
+    追加带新 ``t`` 的样本，否则会被当成未知（未知不会解锁）。
+
+    本进程只读，不向该文件写入任何东西。
     """
 
-    def __init__(self, path, tracker, interval=0.1, log=None):
+    def __init__(self, path, tracker, interval=0.1, max_age=0.6,
+                 max_clock_skew=5.0, on_skip=None, log=None):
         threading.Thread.__init__(self, daemon=True)
         self.path = path
         self.tracker = tracker
         self.interval = max(0.02, float(interval))
+        self.max_age = float(max_age)
+        self.max_clock_skew = float(max_clock_skew)
         self._stop = threading.Event()
         self._log = log or (lambda m: print(m, flush=True))
-        self._offset = 0
-        self._lineno = 0
+        self._on_skip = on_skip
+        self._offset = None       # None = 还没成功打开过
+        self._ident = None
         self.bad = 0
+        self.stats = {'lines': 0, 'applied': 0, 'stale': 0, 'skew': 0,
+                      'bad': 0, 'skipped_history': 0, 'resets': 0}
 
+    # ------------------------------------------------------------- 解析
     def _parse(self, line):
+        """→ (kind, side, seq, t_src) 或 None。"""
         s = line.strip()
-        if not s:
-            return None, None
+        if not s or s.startswith('#'):
+            return None
         if s.startswith('{'):
             try:
                 o = json.loads(s)
             except ValueError:
                 self.bad += 1
-                return None, None
+                self.stats['bad'] += 1
+                return None
+            if not isinstance(o, dict):
+                self.bad += 1
+                self.stats['bad'] += 1
+                return None
             side = o.get('side')
+            if side not in ('left', 'right'):
+                side = None
             seq = o.get('seq')
-            if o.get('valid') is False:
-                return None, None
-            return side, seq
-        return s, None
+            t_src = o.get('t')
+            ev = (o.get('event') or '').lower()
+            if (ev in ('release', 'letgo', 'released')
+                    or o.get('holding') is False
+                    or o.get('valid') is False):
+                return ('release', side, seq, t_src)
+            if side is None:
+                self.bad += 1
+                self.stats['bad'] += 1
+                return None
+            return ('hold', side, seq, t_src)
+        parts = s.split(None, 1)
+        cmd = parts[0].lower()
+        if cmd in ('left', 'right'):
+            return ('hold', cmd, None, None)
+        if cmd in ('release', 'letgo', 'released', 'idle', 'none'):
+            side = parts[1].strip() if len(parts) > 1 else None
+            return ('release', side if side in ('left', 'right') else None,
+                    None, None)
+        self.bad += 1
+        self.stats['bad'] += 1
+        return None
 
-    def poll_once(self):
+    # ------------------------------------------------------------- 读取
+    def _skip_to_end(self, st, reason):
         try:
-            with open(self.path, 'r', encoding='utf-8') as f:
+            with open(self.path, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                self._offset = f.tell()
+        except OSError:
+            self._offset = None
+            return
+        self._ident = (st.st_dev, st.st_ino)
+        self.stats['skipped_history'] += 1
+        self._log('%s HOLD_SKIP_HISTORY %s offset=%d'
+                  % (ts(), reason, self._offset))
+
+    def poll_once(self, now=None, wall=None):
+        now = time.monotonic() if now is None else now
+        wall = time.time() if wall is None else wall
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return 0
+        ident = (st.st_dev, st.st_ino)
+        if self._offset is None:
+            # 首次出现：文件里已有的内容全部当历史，不当新证据
+            self._skip_to_end(st, 'first_open')
+            return 0
+        if ident != self._ident:
+            self.tracker.reset_source()
+            self.stats['resets'] += 1
+            self._skip_to_end(st, 'recreated')
+            return 0
+        if st.st_size < self._offset:
+            # 被截断重写：旧序号作废，从新文件末尾重新开始
+            self.tracker.reset_source()
+            self.stats['resets'] += 1
+            self._skip_to_end(st, 'truncated')
+            return 0
+        if st.st_size == self._offset:
+            return 0
+        try:
+            with open(self.path, 'r', encoding='utf-8',
+                      errors='replace') as f:
                 f.seek(self._offset)
                 lines = f.readlines()
                 self._offset = f.tell()
-        except FileNotFoundError:
-            return 0
         except OSError as e:
             self._log('%s HOLD_FILE_FAIL %s' % (ts(), e))
             return 0
         n = 0
         for line in lines:
-            side, seq = self._parse(line)
-            if side is None:
+            self.stats['lines'] += 1
+            got = self._parse(line)
+            if got is None:
                 continue
-            self._lineno += 1
-            if seq is None:
-                seq = self._lineno
-            if self.tracker.update(side, time.monotonic(), seq=seq):
+            kind, side, seq, t_src = got
+            if t_src is not None:
+                try:
+                    t_src = float(t_src)
+                except (TypeError, ValueError):
+                    self.stats['bad'] += 1
+                    continue
+                age = wall - t_src
+                if age > self.max_age:
+                    self.stats['stale'] += 1
+                    self._skip(kind, side, seq, 'stale', age)
+                    continue
+                if age < -self.max_clock_skew:
+                    self.stats['skew'] += 1
+                    self._skip(kind, side, seq, 'clock_skew', -age)
+                    continue
+                t_mono = now - age
+            else:
+                t_mono = now
+            if kind == 'release':
+                ok = self.tracker.release(side, t_mono, seq=seq,
+                                          source='file')
+            else:
+                ok = self.tracker.update(side, t_mono, seq=seq,
+                                         source='file')
+            if ok:
                 n += 1
+                self.stats['applied'] += 1
         return n
+
+    def _skip(self, kind, side, seq, reason, detail):
+        if self._on_skip is None:
+            return
+        try:
+            self._on_skip(kind=kind, side=side, seq=seq, reason=reason,
+                          detail=round(detail, 3))
+        except Exception:
+            pass
 
     def run(self):
         while not self._stop.is_set():
@@ -256,6 +385,98 @@ class HoldFileWatcher(threading.Thread):
 
     def stop(self):
         self._stop.set()
+
+
+class Session(object):
+    """喂帧 → 判定 → 记录 → 派发，一次动作只派发一次。
+
+    表情执行期间**不暂停观测**：帧照常进检测器、照常落盘；这段时间判定出的
+    触发只计入 ``suppressed``，不排队、不补播。
+    """
+
+    def __init__(self, det, det_cmp=None, speech=None, actions=None,
+                 handhold=None, recorder=None, launch=None, log=None,
+                 compare_period=1.0, clock=time.monotonic):
+        self.det = det
+        self.det_cmp = det_cmp
+        self.speech = speech
+        self.actions = actions
+        self.handhold = handhold
+        self.recorder = recorder
+        self.launch = launch
+        self._log = log or (lambda m: None)
+        self.clock = clock
+        self.compare_period = float(compare_period)
+        self.busy = False
+        self.looks = []          # [(t, side)] 真正派发过的
+        self.suppressed = []     # [(t, side)] 表情期间判定出但不补播的
+        self.stats = {'frames': 0, 'dispatched': 0, 'suppressed': 0}
+        self._last_cmp = -1e9
+
+    def handle_frame(self, deg, age_s, frames, now=None):
+        now = self.clock() if now is None else now
+        side = self.det.feed(deg, age_s, now, frames=frames)
+        cmp_side = None
+        if self.det_cmp is not None:
+            cmp_side = self.det_cmp.feed(deg, age_s, now, frames=frames)
+        self.record(deg, age_s, frames, now, side, cmp_side)
+        self.stats['frames'] += 1
+        if self.det_cmp is not None and (cmp_side or side
+                                         or now - self._last_cmp
+                                         >= self.compare_period):
+            self._last_cmp = now
+            self._log('%s COMPARE compat=%s strict=%s reason=%s dev=%s' % (
+                ts(), cmp_side, side, self.det.reason,
+                self.det.snapshot(deg).get('dev')))
+        if not side:
+            return None
+        if self.busy:
+            self.stats['suppressed'] += 1
+            self.suppressed.append((now, side))
+            self._log('%s SUPPRESS %s (表情执行中，不排队不补播)'
+                      % (ts(), side))
+            return None
+        self.busy = True
+        self.stats['dispatched'] += 1
+        self.looks.append((now, side))
+        if self.launch is not None:
+            self.launch(side)
+        return side
+
+    def finish(self, now=None):
+        now = self.clock() if now is None else now
+        self.busy = False
+        self.det.notify_done(now)
+        if self.det_cmp is not None:
+            self.det_cmp.notify_done(now)
+
+    def record(self, deg, age_s, frames, now, side, cmp_side):
+        if self.recorder is None:
+            return
+        sp, act, hh = self.speech, self.actions, self.handhold
+        self.recorder.write({
+            'kind': 'frame', 'frames': frames, 'age_s': age_s,
+            'deg': {k: v for k, v in (deg or {}).items()
+                    if 'shoulder' in k or 'elbow' in k},
+            'speech': {'speaking': getattr(sp, 'speaking', None),
+                       'enabled': getattr(sp, 'enabled', None),
+                       'tts_samples': getattr(sp, 'tts_samples', 0),
+                       'reason': getattr(sp, 'reason', 'off')},
+            'action': {'phase': getattr(act, 'phase', None),
+                       'id': getattr(act, 'action_id', None),
+                       'source': getattr(act, 'source', None)},
+            'hold': {'state': ({'left': hh.state('left', now),
+                                'right': hh.state('right', now)}
+                               if hh is not None else None),
+                     'confirmed': (hh.confirmed(now)
+                                   if hh is not None else None),
+                     'source_connected': getattr(hh, 'src_connected', False),
+                     'note': 'decision_only_not_input'},
+            'decision': {'side': side, 'reason': self.det.reason,
+                         'armed': self.det.armed,
+                         'locked': self.det._locked,
+                         'compat': cmp_side, 'busy': self.busy},
+        })
 
 
 def main(argv=None):
@@ -290,6 +511,8 @@ def main(argv=None):
                    help='状态样本多旧就算未知')
     p.add_argument('--allow-unknown-speech', action='store_true',
                    help='说话状态未知时仍允许触发（默认阻断）')
+    p.add_argument('--speech-min-samples', type=int, default=1,
+                   help='tts_samples 低于该值一律按未知处理（0 样本≠安静）')
     # ---- 外力牵手证据 ----
     p.add_argument('--hold-file', default=None,
                    help='外部牵手证据桥（只读）：每行 left/right 或'
@@ -298,7 +521,11 @@ def main(argv=None):
                    help='窗口内至少几个样本才算持续牵手（单帧不算）')
     p.add_argument('--hold-window', type=float, default=0.8)
     p.add_argument('--hold-grace', type=float, default=1.5,
-                   help='牵手信号消失多久才算松手（短暂丢样本不算）')
+                   help='牵手信号消失多久才算未知（短暂丢样本不算松手）')
+    p.add_argument('--hold-max-age', type=float, default=0.6,
+                   help='来源时间比本地老多少秒算历史/积压（不算新证据）')
+    p.add_argument('--hold-clock-skew', type=float, default=5.0,
+                   help='来源时钟最多可超前本地多少秒（超过算时钟错位）')
     # ---- 运行 ----
     p.add_argument('--hold', type=float, default=0.0,
                    help='整段做完后额外停留秒数（脚本内部已满5s才回中）')
@@ -317,14 +544,43 @@ def main(argv=None):
         return 0 if ok else 1
 
     strict = not a.compat_angle
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _bye)
+
+    recorder = None
+    if a.record:
+        try:
+            from collect import Recorder
+            recorder = Recorder(a.record)
+        except Exception as e:
+            print('%s RECORD_DISABLED %s' % (ts(), e), flush=True)
+
+    def record_hold_event(kind, side, t, seq=None, **extra):
+        """原始牵手事件落盘（回放只认这些，不认判定结果）。"""
+        if recorder is None:
+            return
+        recorder.write({'kind': kind, 'side': side, 'seq': seq,
+                        'source': extra.get('source'),
+                        'verified': extra.get('verified'),
+                        't_mono': round(float(t), 4)})
+
+    def record_hold_skip(kind, side, seq, reason, detail):
+        if recorder is None:
+            return
+        recorder.write({'kind': 'hold_skip', 'event_kind': kind,
+                        'side': side, 'seq': seq, 'reason': reason,
+                        'detail': detail})
+
     speech = None
     if not a.no_speech_gate:
         speech = SpeechGate(max_age=a.status_max_age,
-                            block_on_unknown=not a.allow_unknown_speech)
+                            block_on_unknown=not a.allow_unknown_speech,
+                            min_tts_samples=a.speech_min_samples)
     actions = ActionGate()
     handhold = HandHoldTracker(min_samples=a.hold_min_samples,
                                window=a.hold_window,
-                               release_grace=a.hold_grace)
+                               release_grace=a.hold_grace,
+                               on_event=record_hold_event)
 
     common = dict(threshold=a.threshold, sustain=a.sustain, rearm=a.rearm,
                   cooldown=a.cooldown, max_age=a.max_age, max_gap=a.max_gap,
@@ -339,18 +595,6 @@ def main(argv=None):
         det_cmp = LiftDetector(mode='compat', speech=speech, actions=actions,
                                handhold=None, **common)
 
-    busy = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, _bye)
-
-    recorder = None
-    if a.record:
-        try:
-            from collect import Recorder
-            recorder = Recorder(a.record)
-        except Exception as e:
-            print('%s RECORD_DISABLED %s' % (ts(), e), flush=True)
-
     poller = None
     if speech is not None:
         poller = StatusPoller(a.speech_url, speech, a.status_interval,
@@ -358,8 +602,25 @@ def main(argv=None):
         poller.start()
     holder = None
     if a.hold_file:
-        holder = HoldFileWatcher(a.hold_file, handhold)
+        holder = HoldFileWatcher(a.hold_file, handhold,
+                                 max_age=a.hold_max_age,
+                                 max_clock_skew=a.hold_clock_skew,
+                                 on_skip=record_hold_skip)
         holder.start()
+
+    sess = Session(det, det_cmp=det_cmp, speech=speech, actions=actions,
+                   handhold=handhold, recorder=recorder,
+                   log=lambda m: print(m, flush=True))
+
+    def worker(side):
+        try:
+            run_look(side, a.flip_pan, a.dry_run, hold=a.hold)
+        finally:
+            sess.finish(time.monotonic())
+
+    sess.launch = lambda side: threading.Thread(
+        target=worker, args=(side,), daemon=True).start()
+
 
     print('%s ARM_LOOK_START mode=%s threshold=%.1f sustain=%.2f rearm=%.1f '
           'rearm_hold=%.1f cooldown=%.1f max_age=%.1f max_gap=%.1f dry=%s '
@@ -394,42 +655,12 @@ def main(argv=None):
                 print('%s JOINTS_FETCH_FAIL %s (joint-web 在跑吗?)' % (ts(), e),
                       flush=True)
             det.interrupt('fetch_fail')   # 失败期间不推进任何连续计时
+            if det_cmp is not None:
+                det_cmp.interrupt('fetch_fail')
             time.sleep(1.0)
             continue
-        if not busy.is_set():
-            now = time.monotonic()
-            side = det.feed(deg, age, now, frames=frames)
-            cmp_side = (det_cmp.feed(deg, age, now, frames=frames)
-                        if det_cmp is not None else None)
-            if det_cmp is not None and (cmp_side or side
-                                        or now - last_cmp >= 1.0):
-                last_cmp = now
-                print('%s COMPARE compat=%s strict=%s reason=%s dev=%s' % (
-                    ts(), cmp_side, side, det.reason,
-                    det.snapshot(deg).get('dev')), flush=True)
-            if recorder is not None:
-                recorder.write({
-                    'frames': frames, 'age_s': age,
-                    'deg': {k: v for k, v in deg.items()
-                            if 'shoulder' in k or 'elbow' in k},
-                    'speech': {'speaking': getattr(speech, 'speaking', None),
-                               'enabled': getattr(speech, 'enabled', None),
-                               'tts_samples': getattr(speech, 'tts_samples', 0),
-                               'reason': getattr(speech, 'reason', 'off')},
-                    'action': {'phase': actions.phase,
-                               'id': actions.action_id,
-                               'source': actions.source},
-                    'hold': {'confirmed': handhold.confirmed(now),
-                             'source_connected': handhold.src_connected},
-                    'decision': {'side': side, 'reason': det.reason,
-                                 'armed': det.armed,
-                                 'locked': det._locked,
-                                 'compat': cmp_side},
-                })
-            if side:
-                busy.set()   # 先占位再起线程，避免线程还没 set 就又喂一帧
-                threading.Thread(target=worker, args=(side,),
-                                 daemon=True).start()
+        # 表情执行期间也照常喂帧与落盘：不排队、不补播（Session 内部禁止）
+        sess.handle_frame(deg, age, frames)
         time.sleep(0.1)
 
 
