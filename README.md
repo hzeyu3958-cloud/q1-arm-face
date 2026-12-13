@@ -1,0 +1,62 @@
+# Q1 抬手联动 + 说话嘴形（RDK X5 上跑）
+
+地瓜 Q1 机器人换装「泰迪熊头」后的两段交互脚本，都跑在 RDK X5 板端，用 Python 写成，
+通过 HTTP 读取关节/播报状态，再经串口驱动面部舵机。
+
+| 子目录 | 作用 |
+|---|---|
+| [`arm_look/`](arm_look/) | 有人抬起 Q1 的手 → 熊头转向那一侧，抬头 20°、四眉全抬、做好奇表情、嘴开合 6 次、同侧耳朵甩 4~5 下，满 5 秒回中 |
+| [`mouth_talk/`](mouth_talk/) | 机器人说话时嘴巴循环开合（含它自己跟用户的对话），说完立刻闭嘴 |
+
+## 共同前提
+
+- 泰迪熊头面部舵机由 24 路舵机控制器驱动，走 `/dev/ttyS1`（9600 8N1）；
+  通道与角度标定见 `arm_look/README.md`、协议见下。
+- 板端另有常驻服务 `servo-web`（端口 8080，下发动作）与 `joint-web`（端口 8082，缓存关节状态）。
+- 舵机串口协议：文本行 `#<通道>P<脉宽>...!`，脉宽 = 500 + 角度 × 200 / 180（角度 0~180°）。
+  帧尾 `!` 触发执行；`arm_look` 用的是「增量帧」——每帧只改需要动的通道，避免后续动作把已就位的头带回正。
+
+## arm_look：抬手 → 看向我
+
+```
+Q1 /upper_body_joint_states → joint-web(8082) /api/joints
+  → arm_look.py 每 0.1s 轮询，判断哪只手被抬起
+  → curious_look.sh <left|right> → /dev/ttyS1 → 泰迪熊头
+```
+
+无相机（原头已换掉），方向按「抬左手看左、抬右手看右」推断；实际方向反了直接加 `--flip-pan`。
+对 Q1 全程只读，不发布话题、不调用 Q1 服务。
+
+```bash
+bash arm_look/start.sh                 # 正式运行（需 joint-web 与 servo-web 在跑）
+python3 arm_look/arm_look.py --dry-run # 只检测打印，不动舵机
+python3 arm_look/arm_look.py --test-look left   # 单独跑一遍整段动作，标定用
+python3 arm_look/arm_look.py --threshold 25     # 走路摆臂误触发就调大
+```
+
+细节（转向角度、甩耳参数 `EAR_FLAPS`、二次加固的防抖逻辑）见 [arm_look/README.md](arm_look/README.md)。
+
+## mouth_talk：说话时嘴动
+
+官方 SDK `q1-sdk-v1.1.8.0` 缺 `TtsStatus` 消息定义，所以自建了一个**只含该消息**的 overlay 包
+（`~/tts_msgs_ws`，原 SDK 不动），用 `raw=True` 收原始 CDR 字节，按实测状态值
+`2 = 开始播报 / 4 = 结束` 驱动通道 13 开合。判状态而不判文本，避免「文本恒非空导致嘴一直动」。
+
+```bash
+bash mouth_talk/start.sh --port 8083 --active --states 2,3 --grace 0.4 \
+    --step 220 --first-ms 160 --brows
+```
+
+systemd 常驻写法见 `mouth_talk/mouth-talk.service`（`After=servo-web.service`，`Restart=always`）。
+踩坑过程与字节布局见 [mouth_talk/README.md](mouth_talk/README.md)。
+
+## 环境
+
+- RDK X5 + ROS 2 Humble（`mouth_talk` 需要 ROS；`arm_look` 不需要）
+- Python 3.10、`requests`
+- Q1 厂家 SDK（`q1-sdk-v1.1.8.0`）与自建 `tts_msgs_ws` overlay（仅 mouth_talk 需要）
+
+## 说明
+
+脚本里的路径（`/home/sunrise/...`）、串口设备与舵机通道号对应的是作者本机机器人，
+移植时按自己的接线改 `servo_map` 与 `start.sh` 顶部的环境变量。

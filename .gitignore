@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.bak
+*.bak_*
+.DS_Store
+Thumbs.db

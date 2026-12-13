@@ -1,0 +1,26 @@
+[Unit]
+Description=MouMeiQi Mouth Talk (speak -> mouth open/close loop)
+# 嘴形靠 servo-web(8080) 下发，必须等它就绪
+After=network-online.target servo-web.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sunrise
+WorkingDirectory=/home/sunrise/doc/4-robot/custom/mouth_talk
+# 按真实 state 字段判断：实测同一请求先 state=2（开始播报），约4s后 state=4（结束）。
+# 不用文本启发式——文本是请求ID、恒非空，会导致嘴一直动。
+# --step/--first-ms：440ms 一个开合、首帧 160ms，解决「对话时嘴跟不上/像延迟」。
+# --brows：说话时随机做 5 个平和眉毛动作（温和/好奇/思考/明亮/轻挑），说完回中性。
+#          外眉一律 ≤100，做不出愤怒态；好奇段/待机表情在跑时自动让路。
+ExecStart=/bin/bash /home/sunrise/doc/4-robot/custom/mouth_talk/start.sh --port 8083 --active --states 2,3 --grace 0.4 --watchdog 25 --step 220 --first-ms 160 --brows
+Restart=always
+RestartSec=3
+StandardOutput=append:/home/sunrise/mouth_talk.log
+StandardError=append:/home/sunrise/mouth_talk.log
+# 停服务时先闭嘴再退出（脚本内已处理 SIGTERM），给足时间
+TimeoutStopSec=10
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
