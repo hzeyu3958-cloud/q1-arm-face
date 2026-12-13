@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""抬手 → 泰迪熊头"看向人"联动（跑在 RDK X5 上）。
+"""抬手 → 毛眉奇"看向人"联动（跑在 RDK X5 上）。
 
 信号流（Q1 侧全程只读）：
   Q1 上报 /upper_body_joint_states
