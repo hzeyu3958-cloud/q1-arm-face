@@ -13,22 +13,26 @@
 输入口径（**判定结果不能当输入**）：
 
 * 帧：``{"kind":"frame","frames":N,"age_s":...,"deg":{...},"speech":{...}}``；
-* 牵手证据：``{"kind":"hold","side":"left","seq":N}`` /
-  ``{"kind":"hold_release","side":"left","seq":N}`` —— 这是**信号源原始事件**，
-  不是 ``frame.hold.confirmed``（后者是判定结果，回放一律不读）；
-* 人工标记：``{"kind":"marker","event":"scene|expect|hold_mark|release_mark"}``。
+* 牵手证据：``{"kind":"hold","side":"left","seq":N,"t_src":...}`` /
+  ``{"kind":"hold_release",...}`` / ``{"kind":"hold_invalid",...}`` —— 这是
+  **信号源原始事件**，不是 ``frame.hold.confirmed``（后者是判定结果，回放一律不读）；
+  ``t_mono`` 是到达时间（喂入顺序与 NOW 都按它），``t_src`` 是来源时间（只用来验新）；
+* 人工标记：``{"kind":"marker","event":"scene|expect|hold_mark|release_mark"}``；
+* 运行配置：``{"kind":"meta","mode":...,"speech_gate":bool,"params":{...},
+  "hold_params":{...}}``——回放按它还原；缺字段 / 被命令行覆盖会在报告里标出。
 
 评分口径（每次牵手单独统计）：
 
-* 误触发：落在任何牵手区间之外的触发；
-* 漏触发：一次牵手区间里没有任何触发；
+* 误触发：落在任何**人工牵手区间**之外的触发；
+* 漏触发：一次人工牵手区间里没有任何触发；
 * 方向错误：区间内首次触发的侧与标记不符；
 * 重复触发：同一区间内触发 ≥ 2 次；
 * 触发延迟：首次触发时刻 - 该次牵手的开始时刻。
 
-牵手区间优先用人工标记（``hold_mark`` / ``release_mark``）；没有标记时用
-证据源原始事件（``kind=hold`` / ``hold_release``）合并出来，并在 ``source``
-里注明。**人工标签只用于评分，不参与识别**；回放里没有任何"标签 → 判定"的通路。
+评分**只认人工区间或人工场景期望**：有 ``hold_mark`` 时用牵手区间；否则按
+``marker:scene/expect`` 声明（``expect none`` 场景里的任何触发都计误触发）。
+证据源原始事件**不能**被当成标准答案（那等于用被测信号自证），只作诊断输出；
+两者都没有时报告标 ``scored=false``（未评分）。
 """
 from __future__ import annotations
 
@@ -48,8 +52,14 @@ RELEASE_SLACK = 0.5
 # 相邻同侧证据样本间隔小于此值，视为同一次牵手。
 HOLD_JOIN_GAP = 0.6
 
-SUPPORTED = ('frame', 'hold', 'hold_release', 'marker', 'meta', 'log',
-             'action', 'signal', 'hold_skip')
+SUPPORTED = ('frame', 'hold', 'hold_release', 'hold_invalid', 'marker',
+             'meta', 'log', 'action', 'signal', 'hold_skip')
+
+# 与 arm_look 命令行默认值一致：记录里没带就用这份
+DEFAULTS = dict(threshold=15.0, sustain=0.4, rearm=8.0, rearm_hold=1.5,
+                cooldown=3.0, max_age=1.0, max_gap=0.6)
+HOLD_DEFAULTS = dict(min_samples=3, window=0.8, max_sample_age=0.6,
+                     release_grace=1.5)
 
 
 class ReplayError(Exception):
@@ -157,20 +167,54 @@ def _read_all(path):
     return recs
 
 
-def build(mode, params):
-    speech = guard.SpeechGate()
-    actions = guard.ActionGate()
-    handhold = guard.HandHoldTracker() if mode == 'strict' else None
-    det = guard.LiftDetector(mode=mode, speech=speech, actions=actions,
-                             handhold=handhold, log=lambda m: None, **params)
-    return det, speech, actions, handhold
+def _meta(recs):
+    for r in recs:
+        if r.get('kind') == 'meta' and (r.get('params') or r.get('hold_params')):
+            return r
+    return {}
+
+
+def restore_config(recs, params):
+    """把记录里的运行配置还原成参数。
+
+    → ``(eff_params, cfg, info)``。命令行显式给的值优先，并在 ``info`` 里记下
+    被覆盖的键；记录缺字段也记下来（旧记录的配置不可信）。
+    """
+    meta = _meta(recs)
+    given = dict(params or {})
+    saved = dict(meta.get('params') or {})
+    eff = dict(DEFAULTS)
+    eff.update(saved)
+    overridden = []
+    for k, v in given.items():
+        if k in eff and eff[k] != v:
+            overridden.append(k)
+        eff[k] = v
+    missing = [k for k in DEFAULTS if k not in saved]
+    hold_saved = dict(meta.get('hold_params') or {})
+    hold = dict(HOLD_DEFAULTS)
+    hold.update({k: v for k, v in hold_saved.items() if k in HOLD_DEFAULTS})
+    cfg = {
+        'mode': meta.get('mode'),
+        'speech_gate': meta.get('speech_gate'),
+        'speech_min_samples': meta.get('speech_min_samples'),
+        'allow_unknown_speech': meta.get('allow_unknown_speech'),
+        'hold': hold,
+        'hold_max_age': hold_saved.get('max_age'),
+        'hold_clock_skew': hold_saved.get('clock_skew'),
+    }
+    info = {'has_meta': bool(meta), 'overridden': overridden,
+            'missing': missing}
+    return eff, cfg, info
 
 
 def _order(recs, base):
-    """按单调时间排序；时间相同保持文件顺序。"""
+    """按**到达时间**（t_mono）排序；缺失时退到来源时间；同刻保持文件顺序。"""
     out = []
     for i, r in enumerate(recs):
         t = r.get('t_mono')
+        if t is None:
+            t = r.get('t_src')
         try:
             t = float(t) - base
         except (TypeError, ValueError):
@@ -178,6 +222,25 @@ def _order(recs, base):
         out.append((t, i, r))
     out.sort(key=lambda x: (x[0], x[1]))
     return out
+
+
+def build(mode, params, cfg=None):
+    cfg = cfg or {}
+    min_tts = cfg.get('speech_min_samples')
+    if cfg.get('speech_gate') is False:
+        speech = None                      # 录制时关了语音屏蔽 → 回放也关
+    else:
+        kw = {'block_on_unknown': not cfg.get('allow_unknown_speech', False)}
+        if min_tts:
+            kw['min_tts_samples'] = int(min_tts)
+        speech = guard.SpeechGate(**kw)
+    actions = guard.ActionGate()
+    hold = dict(HOLD_DEFAULTS)
+    hold.update(cfg.get('hold') or {})
+    handhold = (guard.HandHoldTracker(**hold) if mode == 'strict' else None)
+    det = guard.LiftDetector(mode=mode, speech=speech, actions=actions,
+                             handhold=handhold, log=lambda m: None, **params)
+    return det, speech, actions, handhold
 
 
 def build_intervals_manual(marks, t_end):
@@ -239,13 +302,29 @@ def assign(intervals, triggers):
 
 
 def replay(path, mode='strict', params=None, show=False):
-    params = dict(params or {})
     recs = _read_all(path)
+    params, cfg, cfg_info = restore_config(recs, params)
     frames = [r for r in recs if r.get('kind') == 'frame']
     base = float(frames[0].get('t_mono') or 0.0)
-    det, speech, actions, handhold = build(mode, params)
+    det, speech, actions, handhold = build(mode, params, cfg)
 
-    holds_present = any(r.get('kind') in ('hold', 'hold_release') for r in recs)
+    src_base = {}          # 来源时间 → 回放时间轴的偏移（首次对齐）
+
+    def src_rel(rec, t):
+        """来源时间归一化到与到达时间同一刻度；没有就返回 None。"""
+        ts = rec.get('t_src')
+        if ts is None:
+            return None
+        try:
+            ts = float(ts)
+        except (TypeError, ValueError):
+            return None
+        if 'base' not in src_base:
+            src_base['base'] = ts - t
+        return round(ts - src_base['base'], 6)
+
+    holds_present = any(r.get('kind') in ('hold', 'hold_release',
+                                          'hold_invalid') for r in recs)
     marks = []
     hold_events = []
     scenes = []
@@ -260,9 +339,10 @@ def replay(path, mode='strict', params=None, show=False):
         if kind == 'frame':
             last_t = t
             sp = rec.get('speech') or {}
-            speech.sample({'speaking': sp.get('speaking'),
-                           'enabled': sp.get('enabled'),
-                           'tts_samples': sp.get('tts_samples')}, t)
+            if speech is not None:
+                speech.sample({'speaking': sp.get('speaking'),
+                               'enabled': sp.get('enabled'),
+                               'tts_samples': sp.get('tts_samples')}, t)
             deg = rec.get('deg') or {}
             side = det.feed(deg, rec.get('age_s'), t, frames=rec.get('frames'))
             cur.frames += 1
@@ -276,16 +356,20 @@ def replay(path, mode='strict', params=None, show=False):
                 events.append((t, '%s - frame=%s reason=%s dev=%s'
                                % (mode, rec.get('frames'), det.reason,
                                   (rec.get('decision') or {}).get('dev'))))
-        elif kind == 'hold':
+        elif kind in ('hold', 'hold_release', 'hold_invalid'):
             side = rec.get('side')
-            if handhold is not None and side in ('left', 'right'):
-                handhold.update(side, t, seq=rec.get('seq'), source='file')
-            hold_events.append((t, 'hold', side))
-        elif kind == 'hold_release':
-            side = rec.get('side')
+            t_src = src_rel(rec, t)      # 按来源时间验新，NOW 仍用到达时间
             if handhold is not None:
-                handhold.release(side, t, seq=rec.get('seq'), source='file')
-            hold_events.append((t, 'hold_release', side))
+                if kind == 'hold' and side in ('left', 'right'):
+                    handhold.update(side, t, seq=rec.get('seq'),
+                                    source='file', t_src=t_src)
+                elif kind == 'hold_release':
+                    handhold.release(side, t, seq=rec.get('seq'),
+                                     source='file', t_src=t_src)
+                elif kind == 'hold_invalid':
+                    handhold.invalidate(side, t, seq=rec.get('seq'),
+                                        source='file', t_src=t_src)
+            hold_events.append((t, kind, side))
         elif kind == 'marker':
             ev = rec.get('event')
             if ev == 'scene':
@@ -302,19 +386,22 @@ def replay(path, mode='strict', params=None, show=False):
     if cur.t_end is None:
         cur.close(last_t)
 
+    # 评分只用人工标注：hold_mark 区间 > 场景 expect；证据事件不能当标准答案
     if marks and any(m[0] == 'hold_mark' for m in marks):
         intervals = build_intervals_manual(marks, last_t)
         interval_source = 'marker'
-    elif hold_events:
-        intervals = build_intervals_source(hold_events, last_t)
-        interval_source = 'source'
+        scoring = 'hold_interval'
     else:
         intervals = []
-        interval_source = 'none'
+        scoring = 'scene_expect'
+        interval_source = 'source(仅诊断)' if hold_events else 'none'
 
+    diag_intervals = ([] if intervals else
+                      build_intervals_source(hold_events, last_t))
     false_triggers = assign(intervals, triggers)
     iv_rows = [iv.score() for iv in intervals]
-    scoring = 'hold_interval' if intervals else 'scene_expect'
+    scored = bool(intervals) or any(
+        sc.expect in ('none', 'left', 'right') for sc in scenes if sc.frames)
 
     rows = []
     for sc in scenes:
@@ -346,14 +433,17 @@ def replay(path, mode='strict', params=None, show=False):
     totals = {
         'mode': mode,
         'scoring': scoring,
+        'scored': scored,
         'hold_input': 'raw_events' if holds_present else 'none',
         'interval_source': interval_source,
         'scenes': len(rows),
         'frames': sum(r['frames'] for r in rows),
         'triggers': len(triggers),
         'hold_intervals': len(intervals),
-        'false_triggers': len(false_triggers),
+        'diagnostic_intervals': [iv.score() for iv in diag_intervals],
+        'false_triggers': sum(r['false_trigger'] for r in rows),
         'false_trigger_scenes': sum(1 for r in rows if r['false_trigger']),
+        'config': cfg_info,
         'missed_holds': sum(1 for iv in intervals if iv.verdict == 'missed'),
         'wrong_side_holds': sum(1 for iv in intervals
                                 if iv.verdict == 'wrong_side'),
@@ -374,20 +464,23 @@ def main(argv=None):
     p.add_argument('jsonl')
     p.add_argument('--mode', choices=['strict', 'compat', 'both'],
                    default='strict')
-    p.add_argument('--threshold', type=float, default=15.0)
-    p.add_argument('--sustain', type=float, default=0.4)
-    p.add_argument('--rearm', type=float, default=8.0)
-    p.add_argument('--rearm-hold', type=float, default=1.5)
-    p.add_argument('--cooldown', type=float, default=3.0)
-    p.add_argument('--max-age', type=float, default=1.0)
-    p.add_argument('--max-gap', type=float, default=0.6)
+    p.add_argument('--threshold', type=float, default=None,
+                   help='不填就用记录里的配置')
+    p.add_argument('--sustain', type=float, default=None)
+    p.add_argument('--rearm', type=float, default=None)
+    p.add_argument('--rearm-hold', type=float, default=None)
+    p.add_argument('--cooldown', type=float, default=None)
+    p.add_argument('--max-age', type=float, default=None)
+    p.add_argument('--max-gap', type=float, default=None)
     p.add_argument('--show', action='store_true', help='打印逐帧判定')
     p.add_argument('--json', default=None, help='把统计写进 JSON')
     a = p.parse_args(argv)
 
-    params = dict(threshold=a.threshold, sustain=a.sustain, rearm=a.rearm,
-                  rearm_hold=a.rearm_hold, cooldown=a.cooldown,
-                  max_age=a.max_age, max_gap=a.max_gap)
+    params = {k: v for k, v in (
+        ('threshold', a.threshold), ('sustain', a.sustain),
+        ('rearm', a.rearm), ('rearm_hold', a.rearm_hold),
+        ('cooldown', a.cooldown), ('max_age', a.max_age),
+        ('max_gap', a.max_gap)) if v is not None}
     modes = ['strict', 'compat'] if a.mode == 'both' else [a.mode]
     out = {'file': os.path.abspath(a.jsonl), 'results': {}}
     any_bad = False
@@ -401,9 +494,22 @@ def main(argv=None):
         out['results'][mode] = {'totals': totals, 'scenes': rows,
                                 'holds': iv_rows,
                                 'stats': det.snapshot()['stats']}
-        print('== mode=%s 评分=%s 牵手区间来源=%s 原始证据=%s =='
-              % (mode, totals['scoring'], totals['interval_source'],
-                 totals['hold_input']))
+        print('== mode=%s 评分=%s%s 牵手区间来源=%s 原始证据=%s =='
+              % (mode, totals['scoring'],
+                 '' if totals['scored'] else '（未评分）',
+                 totals['interval_source'], totals['hold_input']))
+        info = totals['config']
+        if not info['has_meta']:
+            print('[warn] 记录里没有 kind=meta：无法还原运行配置，'
+                  '下列参数用内置默认值，结论只能当参考。')
+        elif info['missing']:
+            print('[warn] 记录缺配置字段 %s：按默认值补齐。'
+                  % '/'.join(info['missing']))
+        if info['overridden']:
+            print('[warn] 命令行覆盖了记录里的配置：%s'
+                  % '/'.join(info['overridden']))
+        if not totals['scored']:
+            print('[warn] 没有人工牵手区间或场景期望：本文件只作诊断，未评分。')
         print('帧 %d，场景 %d，触发 %d 次；牵手 %d 次，误触发 %d，漏触发 %d，'
               '方向错误 %d，重复 %d' % (
                   totals['frames'], totals['scenes'], totals['triggers'],

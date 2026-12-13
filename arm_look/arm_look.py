@@ -212,10 +212,15 @@ class HoldFileWatcher(threading.Thread):
       * 首次打开时**跳过文件里已有的内容**——历史/积压不算新证据；
       * 带 ``t``（来源端墙钟秒）的行按「来源时间」判新旧：比本地老超过
         ``max_age`` → stale；比本地超前超过 ``max_clock_skew`` → clock_skew；
+        超前但在容差内的样本按「到达时间」记，**不会因为负帧龄而延长有效期**；
       * 不带 ``t`` 的行只能用「到达时间」：能排除积压，排除不了旧数据，
         所以正式信号源应当带 ``t`` 或 ``seq``；
       * 文件被截断/重建 → 重新跳到末尾并 ``tracker.reset_source()`` 清序号；
-      * 序号必须严格递增，重复/乱序一律丢弃。
+      * 序号必须严格递增、来源时间必须前进，重复/乱序一律丢弃；
+      * ``valid:false`` → ``invalidate``（未知），**不是**松手；
+        ``holding:false`` / ``release`` 才是明确松手；
+      * 事件名不是字符串、``side`` 不是 left/right 等类型错误 → 计 bad 并跳过，
+        不中断读取、也绝不被推断成牵手或松手。
 
     时钟与重启约定：来源端与板端必须同一台机器或做过对时；进程重启后文件
     里残留的旧行会被整体跳过，因此「重启时正牵着」需要来源端在重启后重新
@@ -225,7 +230,7 @@ class HoldFileWatcher(threading.Thread):
     """
 
     def __init__(self, path, tracker, interval=0.1, max_age=0.6,
-                 max_clock_skew=5.0, on_skip=None, log=None):
+                 max_clock_skew=1.0, on_skip=None, log=None):
         threading.Thread.__init__(self, daemon=True)
         self.path = path
         self.tracker = tracker
@@ -259,18 +264,30 @@ class HoldFileWatcher(threading.Thread):
                 self.stats['bad'] += 1
                 return None
             side = o.get('side')
-            if side not in ('left', 'right'):
+            if not isinstance(side, str) or side not in ('left', 'right'):
                 side = None
             seq = o.get('seq')
             t_src = o.get('t')
-            ev = (o.get('event') or '').lower()
+            ev = o.get('event')
+            if ev is None:
+                ev = ''
+            elif not isinstance(ev, str):
+                self._bad_line()       # 事件名类型不对：整行坏，不当任何事件
+                return None
+            ev = ev.strip().lower()
+            holding = o.get('holding')
+            valid = o.get('valid')
             if (ev in ('release', 'letgo', 'released')
-                    or o.get('holding') is False
-                    or o.get('valid') is False):
+                    or holding is False):
                 return ('release', side, seq, t_src)
+            if valid is False or ev in ('invalid', 'invalidated'):
+                # 数据失效 ≠ 松手：只把该侧变成未知，不解锁
+                return ('invalid', side, seq, t_src)
+            if ev:
+                self._bad_line()       # 未知事件名：不猜
+                return None
             if side is None:
-                self.bad += 1
-                self.stats['bad'] += 1
+                self._bad_line()
                 return None
             return ('hold', side, seq, t_src)
         parts = s.split(None, 1)
@@ -281,9 +298,12 @@ class HoldFileWatcher(threading.Thread):
             side = parts[1].strip() if len(parts) > 1 else None
             return ('release', side if side in ('left', 'right') else None,
                     None, None)
+        self._bad_line()
+        return None
+
+    def _bad_line(self):
         self.bad += 1
         self.stats['bad'] += 1
-        return None
 
     # ------------------------------------------------------------- 读取
     def _skip_to_end(self, st, reason):
@@ -340,12 +360,14 @@ class HoldFileWatcher(threading.Thread):
             if got is None:
                 continue
             kind, side, seq, t_src = got
+            t_src_used = None
             if t_src is not None:
                 try:
                     t_src = float(t_src)
                 except (TypeError, ValueError):
-                    self.stats['bad'] += 1
+                    self._bad_line()
                     continue
+                t_src_used = t_src
                 age = wall - t_src
                 if age > self.max_age:
                     self.stats['stale'] += 1
@@ -355,15 +377,19 @@ class HoldFileWatcher(threading.Thread):
                     self.stats['skew'] += 1
                     self._skip(kind, side, seq, 'clock_skew', -age)
                     continue
-                t_mono = now - age
+                # 负帧龄不能延长有效期：超前样本按到达时间记
+                t_mono = now - max(age, 0.0)
             else:
                 t_mono = now
             if kind == 'release':
                 ok = self.tracker.release(side, t_mono, seq=seq,
-                                          source='file')
+                                          source='file', t_src=t_src_used)
+            elif kind == 'invalid':
+                ok = self.tracker.invalidate(side, t_mono, seq=seq,
+                                             source='file', t_src=t_src_used)
             else:
                 ok = self.tracker.update(side, t_mono, seq=seq,
-                                         source='file')
+                                         source='file', t_src=t_src_used)
             if ok:
                 n += 1
                 self.stats['applied'] += 1
@@ -524,8 +550,9 @@ def main(argv=None):
                    help='牵手信号消失多久才算未知（短暂丢样本不算松手）')
     p.add_argument('--hold-max-age', type=float, default=0.6,
                    help='来源时间比本地老多少秒算历史/积压（不算新证据）')
-    p.add_argument('--hold-clock-skew', type=float, default=5.0,
-                   help='来源时钟最多可超前本地多少秒（超过算时钟错位）')
+    p.add_argument('--hold-clock-skew', type=float, default=1.0,
+                   help='来源时钟最多可超前本地多少秒（超过算时钟错位并丢弃；'
+                        '容差内的超前样本按到达时间记，不延长有效期）')
     # ---- 运行 ----
     p.add_argument('--hold', type=float, default=0.0,
                    help='整段做完后额外停留秒数（脚本内部已满5s才回中）')
@@ -556,13 +583,23 @@ def main(argv=None):
             print('%s RECORD_DISABLED %s' % (ts(), e), flush=True)
 
     def record_hold_event(kind, side, t, seq=None, **extra):
-        """原始牵手事件落盘（回放只认这些，不认判定结果）。"""
+        """原始牵手事件落盘（回放只认这些，不认判定结果）。
+
+        ``t_mono`` 是**到达时间**（本地单调），``t_src`` 是来源端墙钟。回放按
+        到达顺序喂入、按来源时间验新，两者必须分开存。
+        """
         if recorder is None:
             return
-        recorder.write({'kind': kind, 'side': side, 'seq': seq,
-                        'source': extra.get('source'),
-                        'verified': extra.get('verified'),
-                        't_mono': round(float(t), 4)})
+        ev = {'kind': kind, 'side': side, 'seq': seq,
+              'source': extra.get('source'),
+              'verified': extra.get('verified'),
+              't_mono': round(float(t), 4)}
+        if extra.get('t_src') is not None:
+            try:
+                ev['t_src'] = round(float(extra['t_src']), 4)
+            except (TypeError, ValueError):
+                pass
+        recorder.write(ev)
 
     def record_hold_skip(kind, side, seq, reason, detail):
         if recorder is None:
@@ -612,10 +649,34 @@ def main(argv=None):
                    handhold=handhold, recorder=recorder,
                    log=lambda m: print(m, flush=True))
 
+    if recorder is not None:
+        # 运行配置 + 证据桥参数：回放按这份还原（缺字段会在报告里标出）
+        recorder.write({'kind': 'meta', 'tool': 'arm_look/arm_look.py',
+                        'mode': 'strict' if strict else 'compat',
+                        'speech_gate': speech is not None,
+                        'speech_min_samples': a.speech_min_samples,
+                        'allow_unknown_speech': bool(a.allow_unknown_speech),
+                        'hold_file': a.hold_file,
+                        'params': dict(common),
+                        'hold_params': {'min_samples': handhold.min_samples,
+                                        'window': handhold.window,
+                                        'max_sample_age': handhold.max_sample_age,
+                                        'release_grace': handhold.release_grace,
+                                        'max_age': a.hold_max_age,
+                                        'clock_skew': a.hold_clock_skew}})
+
     def worker(side):
+        """动作线程：跑完（或抛异常）都必须交回会话，否则会话永久忙。"""
+        ok = False
         try:
-            run_look(side, a.flip_pan, a.dry_run, hold=a.hold)
+            ok = run_look(side, a.flip_pan, a.dry_run, hold=a.hold)
+        except Exception as e:                      # noqa: BLE001
+            print('%s LOOK_FAILED %s %s: %s' % (ts(), side, type(e).__name__, e),
+                  flush=True)
         finally:
+            if not ok:
+                print('%s LOOK_NOT_OK %s（动作返回失败，已释放忙碌状态；'
+                      '冷却后仍可接受下一次合法请求）' % (ts(), side), flush=True)
             sess.finish(time.monotonic())
 
     sess.launch = lambda side: threading.Thread(
@@ -632,19 +693,7 @@ def main(argv=None):
         print('%s STRICT_SILENT 无外力牵手证据源（--hold-file 未设置）：'
               '严格模式不会触发；外力牵手识别尚未验证。' % ts(), flush=True)
 
-    def worker(side):
-        busy.set()
-        try:
-            run_look(side, a.flip_pan, a.dry_run, hold=a.hold)
-        finally:
-            done = time.monotonic()
-            det.notify_done(done)
-            if det_cmp is not None:
-                det_cmp.notify_done(done)
-            busy.clear()
-
     fails = 0
-    last_cmp = -1e9
     while True:
         try:
             deg, age, frames = fetch_joints(a.joints_url)

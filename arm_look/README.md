@@ -545,13 +545,20 @@ release left                                    # 纯文本松手，两侧用 re
 - **首次打开先跳到文件末尾**：文件里已有的行是历史/积压，不算新证据；
   文件被截断或重建同样重新跳到末尾，并清空序号（`tracker.reset_source()`）；
 - 带 `t`（来源端墙钟秒）的行按**来源时间**判新旧：比本地老超过 `--hold-max-age`
-  → stale；比本地超前超过 `--hold-clock-skew` → 丢弃。不带 `t` 的行只能用到达时间，
+  → stale；比本地超前超过 `--hold-clock-skew`（默认 1s）→ 丢弃。超前但落在容差内的
+  样本按**到达时间**记，不会因为负帧龄延长有效期。不带 `t` 的行只能用到达时间，
   只能排除积压、排除不了旧数据，所以正式信号源应当带 `t` 或 `seq`；
-- 序号必须严格递增，重复/乱序一律丢弃；
+- **时间和序号都验新**：序号必须严格递增，同一侧的来源时间必须前进；同一采样时刻
+  连写 `seq=1,2,3` 不能凑成"持续牵手"（按侧分别记时间，左右各一条是合法的）；
 - 窗口 0.8s 内同侧样本 ≥ 3 个才算「持续牵手」，**只收到一帧不算**；
 - 双侧同时有样本 → 不明，不触发；
 - **三态**：牵住 / 已松开 / 未知。`--hold-grace`（1.5s）内短暂丢样本仍算牵住，
   超过就只是**未知**；未知期间不解锁、不补播，只有明确的松手事件才能解锁；
+- **`valid:false` 是失效不是松手**：立即撤销该侧确认（样本清空、记 `hold_invalid`），
+  该侧变**未知**，锁定状态保持不变。`holding:false` / `release` / `letgo` 才是松手，
+  松手会清掉该侧旧样本——松手前后不得拼计数，该侧从 0 重新数；
+- 事件名不是字符串、`side` 不是 `left`/`right`、未知事件名：计 `bad` 并跳过该行，
+  不中断读取，也**绝不**被推断成牵手或松手；后续合法记录照常生效；
 - 时钟约定：来源端与板端同机或做过对时；进程重启时若正牵着，来源端必须重新追加
   带新 `t` 的样本，否则记未知（未知不会解锁，不会误转头）。
 
@@ -561,7 +568,8 @@ release left                                    # 纯文本松手，两侧用 re
 ## 命令
 
 ```bash
-# 离线回归（51 项：14 项旧用例 + 17 组第一阶段验收 + 20 项复验修正）
+# 离线回归（67 项：14 项旧用例 + 17 组第一阶段验收 + 20 项复验修正
+# + 2 项主程序派发 + 14 项第三轮复验）
 python3 -m pytest -q tests
 
 # 只检测不动舵机；严格模式下同时打印兼容判定对照（COMPARE）
@@ -574,12 +582,17 @@ python3 arm_look/collect.py --out /tmp/run_20261213.jsonl --duration 120 \
 # 想同时看 Q1 自己的动作状态（只记录、不接入屏蔽）：
 #     --ros-get-mc-action --mc-poll 1.0
 
-# 离线回放评分（无 ROS、无板子）
+# 离线回放评分（无 ROS、无板子；参数默认取记录里的 meta 配置）
 python3 arm_look/replay.py /tmp/run_20261213.jsonl --mode both
 python3 arm_look/replay.py /tmp/run_20261213.jsonl --mode strict --show
+python3 arm_look/replay.py /tmp/run_20261213.jsonl --threshold 20   # 显式覆盖
+# 评分口径：有 hold_mark 才按牵手区间；否则只看 marker 的 scene/expect
+# （expect none 场景里的任何触发都算误触发）。证据源原始事件只作诊断，
+# 两者都没有时报告标 "未评分"。
 
 # 复验清单的场景复现（可对任意版本跑，用于修正前后对照）
 python3 arm_look/repro_compare.py --pkg <含 arm_look/ 的旧版本目录>
+python3 arm_look/repro_round3.py --pkg <含 arm_look/ 的旧版本目录>
 ```
 
 ## 残余风险与未验证项（如实说明）
@@ -595,7 +608,11 @@ python3 arm_look/repro_compare.py --pkg <含 arm_look/ 的旧版本目录>
   （`req.request = CommonRequest()`），字段来自板端已跑通的 `q1_face_bridge.py`，
   但**本轮未在真机上跑过**，取不到就记 `available=false`，不做猜测。
 - 采集工具的人工标记只用于事后评分，不参与识别；回放也**不读**判定结果字段
-  （`hold.confirmed` / `decision`），只认 `kind=hold` / `hold_release` 原始事件。
+  （`hold.confirmed` / `decision`），只认 `kind=hold` / `hold_release` / `hold_invalid`
+  原始事件。两条写入路径都存「到达时间 `t_mono`」+「来源时间 `t_src`」：回放按到达
+  顺序喂入、用来源时间验新，晚到的证据不会被提前使用。
+- 回放会从记录的 `kind=meta` 还原模式、语音开关、阈值和牵手参数；旧记录缺字段时
+  按内置默认补齐并在报告里打印 `[warn]`，结论只能当参考。
 - 不记录语音内容与连接凭据。
 
 ## 回退

@@ -327,19 +327,24 @@ class ActionGate(object):
 class HandHoldTracker(object):
     """外部"实际牵手"证据，三态：``held`` / ``released`` / ``unknown``。
 
-    ``update(side, now, seq=..., valid=True)``
-        有效握手样本。``seq`` 严格递增才算新样本；没有 ``seq`` 时用本地单调
-        时间戳判新（同一时刻的重复样本丢弃）。旧样本不能用新的肩角帧"续命"。
+    ``update(side, now, seq=..., valid=True, t_src=...)``
+        有效握手样本。``seq`` 严格递增、时间戳严格前进才算新样本；同时给了
+        来源时间和序号时**两者都要验新**（同一采样时刻的重复上报不能拼成持续
+        牵手）。旧样本不能用新的肩角帧"续命"。
 
     ``release(side=None, now=...)``
-        明确的松手事件；``valid=False`` 的样本也走这里（来源自己说"此刻没握着"）。
-        松手锁存到该侧出现新的握手样本为止。
+        明确的松手事件（``holding:false`` / ``release``）。松手锁存到该侧出现
+        新的握手样本为止，并**清掉该侧的旧样本**：松手前后不能拼计数。
+
+    ``invalidate(side=None, now=...)``
+        来源明确说"此刻数据无效"（``valid:false``）：撤销确认、清样本，但
+        **不算松手**——它只把该侧变成 ``unknown``，锁定状态不会被它解开。
 
     ``state(side, now)``
         * ``held``    ：``release_grace`` 内还有该侧新鲜样本（短暂丢样本仍是牵住）；
         * ``released``：见到过比握手更新的松手事件；
-        * ``unknown`` ：既没有新鲜样本也没有松手事件。**未知不等于松手**——
-          锁定期间遇到 unknown 必须保持锁定，不能用它当解锁依据。
+        * ``unknown`` ：既没有新鲜样本也没有松手事件，或最近一次是"失效"。
+          **未知不等于松手**——锁定期间遇到 unknown 必须保持锁定。
 
     ``confirmed(now)``：状态为 ``held``、窗口内同侧样本 ≥ ``min_samples``、
     且没有对侧样本才返回该侧；单帧、双侧冲突、过期一律 None。
@@ -357,13 +362,15 @@ class HandHoldTracker(object):
         self.release_grace = float(release_grace)
         self.samples = []          # [(t, side)]
         self.last_seq = None
+        self.last_time = {'left': None, 'right': None}   # 来源时间优先
         self.last_seen = {'left': None, 'right': None}
         self.released_at = {'left': None, 'right': None}
         self.last_release_seen = {'left': None, 'right': None}
+        self.invalidated_at = {'left': None, 'right': None}
         self.src_connected = False
         self._on_event = on_event
         self.counts = {'accepted': 0, 'rejected': 0, 'conflicts': 0,
-                       'releases': 0, 'resets': 0}
+                       'releases': 0, 'resets': 0, 'invalidated': 0}
 
     # -- 记录用回调：把原始证据事件原样交给采集器（不参与判定） --
     def _emit(self, kind, side, now, seq=None, **extra):
@@ -374,8 +381,20 @@ class HandHoldTracker(object):
         except Exception:
             pass
 
-    def _seq_ok(self, seq, now):
-        """序号严格递增；没有序号时要求时间严格前进。"""
+    def _seq_ok(self, seq, now, t_src=None, sides=('left', 'right')):
+        """时间严格前进 + 序号严格递增；两者同时给就都验。
+
+        时间按侧分别记：同一时刻左右各上报一条是合法的（两侧冲突需要两边
+        都有样本）；同一侧的同一时刻重复上报不算持续牵手。
+        """
+        try:
+            ts = float(now if t_src is None else t_src)
+        except (TypeError, ValueError):
+            return False
+        for s in sides:
+            lt = self.last_time.get(s)
+            if lt is not None and ts <= lt:
+                return False
         if seq is not None:
             try:
                 seq = int(seq)
@@ -384,16 +403,17 @@ class HandHoldTracker(object):
             if self.last_seq is not None and seq <= self.last_seq:
                 return False
             self.last_seq = seq
-            return True
-        if self.samples and now <= self.samples[-1][0]:
-            return False
+        for s in sides:
+            self.last_time[s] = ts
         return True
 
-    def update(self, side, now, seq=None, valid=True, source='event'):
+    def update(self, side, now, seq=None, valid=True, source='event',
+               t_src=None):
         if not valid or side not in ('left', 'right'):
-            return self.release(side if side in ('left', 'right') else None,
-                                now=now, seq=seq, source=source)
-        if not self._seq_ok(seq, now):
+            return self.invalidate(side if side in ('left', 'right') else None,
+                                   now=now, seq=seq, source=source,
+                                   t_src=t_src)
+        if not self._seq_ok(seq, now, t_src, (side,)):
             self.counts['rejected'] += 1
             return False
         if source in ('event', 'file', 'ros'):
@@ -401,19 +421,21 @@ class HandHoldTracker(object):
         self.samples.append((now, side))
         self.samples = [s for s in self.samples if now - s[0] <= self.window]
         self.last_seen[side] = now
-        # released_at 保留为"最后一次明确松手"的历史：新样本时间更晚就算
-        # held，两个事件之间的瞬间仍然算 released（给检测器留出解锁窗口）。
+        # released_at / invalidated_at 保留为"最后一次明确事件"的历史：
+        # 新样本时间更晚就算 held，两个事件之间的瞬间仍然按事件本身算。
         self.counts['accepted'] += 1
-        self._emit('hold', side, now, seq, source=source)
+        self._emit('hold', side, now, seq, source=source, t_src=t_src)
         return True
 
     def release(self, side=None, now=0.0, seq=None, source='event',
-                verified=True):
+                verified=True, t_src=None):
         """明确的"已松手"。side=None 表示两侧都松开。"""
-        if not self._seq_ok(seq, now):
+        sides = ('left', 'right') if side not in ('left', 'right') else (side,)
+        if not self._seq_ok(seq, now, t_src, sides):
             self.counts['rejected'] += 1
             return False
-        sides = ('left', 'right') if side not in ('left', 'right') else (side,)
+        # 松手后该侧从 0 重新计数：松手前后的样本不得拼接
+        self.samples = [s for s in self.samples if s[1] not in sides]
         for s in sides:
             self.released_at[s] = now
             self.last_release_seen[s] = now
@@ -422,18 +444,40 @@ class HandHoldTracker(object):
         self.counts['releases'] += 1
         self._emit('hold_release',
                    side if side in ('left', 'right') else None,
-                   now, seq, source=source, verified=bool(verified))
+                   now, seq, source=source, verified=bool(verified),
+                   t_src=t_src)
+        return True
+
+    def invalidate(self, side=None, now=0.0, seq=None, source='event',
+                   t_src=None):
+        """数据失效：撤销该侧确认，但**不是**松手、不解锁。"""
+        sides = ('left', 'right') if side not in ('left', 'right') else (side,)
+        if not self._seq_ok(seq, now, t_src, sides):
+            self.counts['rejected'] += 1
+            return False
+        self.samples = [s for s in self.samples if s[1] not in sides]
+        for s in sides:
+            self.invalidated_at[s] = now
+        self.counts['invalidated'] += 1
+        self._emit('hold_invalid',
+                   side if side in ('left', 'right') else None,
+                   now, seq, source=source, t_src=t_src)
         return True
 
     def state(self, side, now):
         seen = self.last_seen.get(side)
         rel = self.released_at.get(side)
-        if seen is not None and (rel is None or seen > rel):
-            if now - seen <= self.release_grace:
-                return self.HELD
+        inv = self.invalidated_at.get(side)
+        newest = [t for t in (seen, rel, inv) if t is not None]
+        if not newest:
             return self.UNKNOWN
-        if rel is not None:
+        top = max(newest)
+        if inv is not None and inv >= top:
+            return self.UNKNOWN        # 失效晚于一切：未知，不解锁
+        if rel is not None and rel >= top:
             return self.RELEASED
+        if now - seen <= self.release_grace:
+            return self.HELD
         return self.UNKNOWN
 
     def confirmed(self, now):
@@ -463,9 +507,11 @@ class HandHoldTracker(object):
         """
         self.samples = []
         self.last_seq = None
+        self.last_time = {'left': None, 'right': None}
         self.last_seen = {'left': None, 'right': None}
         self.released_at = {'left': None, 'right': None}
         self.last_release_seen = {'left': None, 'right': None}
+        self.invalidated_at = {'left': None, 'right': None}
         self.counts['resets'] += 1
 
 

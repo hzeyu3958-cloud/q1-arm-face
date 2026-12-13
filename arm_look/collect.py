@@ -172,6 +172,9 @@ def _extract_action_fields(obj):
 
     字段：``current_action.value`` / ``action_desc`` / ``status.value`` /
     ``source``（实际可能不存在，取不到就是 None，不猜）。
+
+    ``action_desc`` 两种位置都认：嵌在 ``current_action`` 里，或直接在 ``info``
+    顶层（服务响应）。``0`` 是合法动作编号，与"字段缺失"严格区分。
     """
     def g(obj, *names):
         for n in names:
@@ -186,6 +189,8 @@ def _extract_action_fields(obj):
     if value is not None and hasattr(value, 'value'):
         value = value.value
     desc = g(cur, 'action_desc', 'desc') if cur is not None else None
+    if desc is None:
+        desc = g(info, 'action_desc', 'desc')
     status = g(info, 'status', 'state')
     if status is not None and hasattr(status, 'value'):
         status = status.value
@@ -474,6 +479,10 @@ def main(argv=None):
                                      if a.ros_get_mc_action else None),
                'hold_file': a.hold_file,
                'rate': a.rate,
+               # 运行配置：回放按这份还原（采集器始终采样语音）
+               'mode': 'both',
+               'speech_gate': True,
+               'speech_min_samples': a.speech_min_samples,
                'params': common,
                'hold_params': {'min_samples': handhold.min_samples,
                                'window': handhold.window,

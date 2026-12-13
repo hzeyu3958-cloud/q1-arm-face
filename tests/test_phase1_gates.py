@@ -335,6 +335,12 @@ def test_collect_jsonl_replay_scores_scenes(tmp_path):
     assert totals['false_triggers'] == 0
     assert totals['missed_holds'] == 0
     assert totals['hold_input'] == 'raw_events'
+    # 没有人工 hold_mark：只能按场景声明的 expect 评分，证据事件仅作诊断
+    assert totals['scoring'] == 'scene_expect' and totals['scored'] is True
+    assert holds == [], '证据源事件不得被当成评分区间（不能自证）'
+    assert len(totals['diagnostic_intervals']) == 1
+    assert totals['diagnostic_intervals'][0]['side'] == 'left'
     by_name = {s['scene']: s for s in scenes}
     assert by_name['left_hold']['sides'] == ['left']
-    assert holds[0]['side'] == 'left' and holds[0]['verdict'] == 'ok'
+    assert by_name['left_hold']['missed'] == 0
+    assert by_name['rest']['false_trigger'] == 0
