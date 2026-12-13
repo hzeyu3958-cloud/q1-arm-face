@@ -18,9 +18,10 @@
 
 用法：
   python3 arm_look.py                  # 正式运行（需 joint-web 与 servo-web 在跑）
-  python3 arm_look.py --dry-run        # 只检测打印，不动舵机
+  python3 arm_look.py --dry-run        # 只检测打印，不动舵机（同时对照 compat/strict）
   python3 arm_look.py --test-look left # 单独执行一次整段动作（标定/验证用）
   python3 arm_look.py --threshold 25   # 触发阈值（度），走路摆臂误触发就调大
+  python3 arm_look.py --hold-file /tmp/hold.jsonl   # 接入外力牵手证据（严格模式）
 
 检测逻辑（2026-12-06 二次加固：消除"同一次拉手反复摇头"）：
   - 启动后采集 2 秒关节帧取中位数作"自然下垂"基线（门槛：roll<20/pitch<15/yaw<10）；
@@ -36,13 +37,25 @@
   - 数据陈旧（帧龄 > 1s）不触发；动作执行中不喂检测器，不重复触发。
 
 已知局限：Q1 走路时手臂大幅摆动仍可能误触发，可调大 --threshold / --sustain。
+
+第一阶段（2026-12-13）触发判断：
+  - 默认 strict：必须同时有「同侧角度候选（阈值+持续）」和「新鲜连续的外力
+    牵手证据」（--hold-file 只读桥）才触发一次；没证据一律静默。
+    --compat-angle 可回退旧角度判定，但仍可能误触发，禁止自动降级。
+  - 帧去重/断流：相同 frames、帧号回退、帧龄>1s、间隔>0.6s、关键关节缺失或
+    NaN 都中断连续计时，恢复后重新积累（断流时间不算）。
+  - 说话屏蔽：默认读 mouth_talk /status（短超时 0.3s）。说话开始清候选；
+    说完时手还举着要等该侧稳定回位；状态未知默认阻断（记原因）。
+  - 自主动作屏蔽：ActionGate 提供 start/running/end/ack；已知 3001/3004/
+    3012–3014。动作发起端不在本仓库，未接通时严格模式本来就静默。
+  - 已锁定后不换边、不重复；短暂掉线/牵引减小不算松手；确认回位+冷却后才
+    允许下一轮。
 本脚本不打开串口、不 import rclpy、不向 Q1 发布任何话题或调用任何服务。
 """
 import argparse
 import json
 import os
 import signal
-import statistics
 import subprocess
 import sys
 import threading
@@ -50,6 +63,8 @@ import time
 import urllib.request
 
 JOINTS_URL = 'http://127.0.0.1:8082/api/joints'
+# mouth_talk 的只读状态接口（speaking / enabled / tts_samples）。
+SPEECH_URL = 'http://127.0.0.1:8083/status'
 # 预制动作名：定义在板上 /home/sunrise/expressions.sh 的 PRESETS 段，
 # 网页 8080 上会自动出现同名按钮，可单独点着看效果。
 #
@@ -59,10 +74,14 @@ JOINTS_URL = 'http://127.0.0.1:8082/api/joints'
 LOOK_SCRIPT = 'curious_look.sh'   # 整段时序由它负责（增量帧，头会保持朝向）
 LOOK_TOTAL_S = 5.6                # 转向+四眉+好奇+嘴6次+满5s回中，实测 5.6s
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SIDE_JOINTS = {
-    'left': ('left_shoulder_pitch_joint', 'left_shoulder_roll_joint'),
-    'right': ('right_shoulder_pitch_joint', 'right_shoulder_roll_joint'),
-}
+# 触发守卫在 guard.py（纯逻辑、无 I/O）：帧新鲜度与去重、说话/自主动作屏蔽、
+# 外力牵手证据、严格/兼容两套检测器。按文件路径注入 sys.path，保证直接运行与
+# importlib 按路径加载（测试）两种方式都能 import。
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from guard import (  # noqa: E402
+    LiftDetector, SpeechGate, ActionGate, HandHoldTracker,
+)
 
 
 def ts():
@@ -114,162 +133,134 @@ def _bye(signum, frame):
     raise SystemExit(0)
 
 
-# 自然下垂门槛（2026-12-06 收紧）：实测真下垂 roll≈13°/pitch≈1°/yaw≈0.5°；
-# 旧 30° 门槛曾被"被扶着微抬"的手臂（roll 27.9°/pitch 22.2°）骗过，污染基线。
-NATURAL_ROLL = 20.0
-NATURAL_YAW = 10.0
-NATURAL_PITCH = 15.0
+# 自然下垂门槛、SIDE_JOINTS、旧 LiftDetector 已移入 guard.py（2026-12-13 第一阶段）。
 
-
-def natural_pose(deg):
-    """手臂自然下垂才允许校准，避免把抬起的姿势当成基准。"""
-    for side in ('left', 'right'):
-        for axis, lim in (('roll', NATURAL_ROLL), ('yaw', NATURAL_YAW),
-                          ('pitch', NATURAL_PITCH)):
-            n = '%s_shoulder_%s_joint' % (side, axis)
-            if n in deg and abs(deg[n]) > lim:
-                return False
-    return True
-
-
-class LiftDetector:
-    """纯逻辑，喂 (关节角度dict, 帧龄, now) 返回 'left'/'right'/None。"""
-
-    def __init__(self, threshold=15.0, sustain=0.4, rearm=8.0,
-                 cooldown=3.0, calib_s=2.0, recalib_after=30.0,
-                 rearm_hold=1.5):
-        self.threshold = threshold
-        self.sustain = sustain
-        self.rearm = rearm
-        self.cooldown = cooldown
-        self.calib_s = calib_s
-        self.recalib_after = recalib_after
-        self.rearm_hold = rearm_hold
-        self.baseline = None
-        self._samples = []
-        self._calib_t0 = None
-        self._above_since = None
-        self._above_side = None
-        self._disarmed_since = None
-        self._back_since = None      # 回位后连续低于 rearm 的起点
-        self._done_at = -1e9         # 上次动作真正结束的时刻
-        self.armed = True
-        self.last_trigger = -1e9
-        self._wait_logged = -1e9
-
-    def notify_done(self, now):
-        """动作线程结束时调用：静默期从这里算起，而不是从触发时算起。"""
-        self._done_at = now
-        self._back_since = None
-        self._above_since = None
-        self._above_side = None
-
-    def deviations(self, deg):
-        out = {}
-        for side, names in SIDE_JOINTS.items():
-            vals = [abs(deg[n] - self.baseline[n])
-                    for n in names if n in deg and n in self.baseline]
-            out[side] = max(vals) if vals else 0.0
-        return out
-
-    def feed(self, deg, age_s, now):
-        if age_s is None or age_s > 1.0 or not deg:
-            return None
-        if self.baseline is None:
-            if not natural_pose(deg):
-                self._calib_t0 = None
-                self._samples = []
-                if now - self._wait_logged >= 5.0:
-                    self._wait_logged = now
-                    print('%s WAIT_NATURAL_POSE (arms down to calibrate)'
-                          % ts(), flush=True)
-                return None
-            if self._calib_t0 is None:
-                self._calib_t0 = now
-            self._samples.append(deg)
-            if now - self._calib_t0 >= self.calib_s and len(self._samples) >= 5:
-                keys = set.intersection(*[set(d) for d in self._samples])
-                self.baseline = {
-                    k: statistics.median(d[k] for d in self._samples)
-                    for k in keys}
-                print('%s CALIBRATED baseline=%s' % (
-                    ts(), {k: round(v, 1) for k, v in self.baseline.items()
-                           if 'shoulder' in k}), flush=True)
-            return None
-        dev = self.deviations(deg)
-        if not self.armed:
-            # 回位判定带回差 + 持续：必须连续 rearm_hold 秒都低于 rearm，
-            # 才认为手真放下了。瞬间掠过阈值不算（防松手回摆来回摇头）。
-            if max(dev.values()) < self.rearm:
-                if self._back_since is None:
-                    self._back_since = now
-                elif now - self._back_since >= self.rearm_hold:
-                    self.armed = True
-                    self._above_since = None
-                    self._above_side = None
-                    self._disarmed_since = None
-                    self._back_since = None
-                    print('%s REARMED (hand back, held %.1fs)'
-                          % (ts(), self.rearm_hold), flush=True)
-                    return None
-            else:
-                self._back_since = None
-            # 脏基线自愈：迟迟回不到基线附近、但姿势已是自然下垂
-            # → 基线可疑，丢弃重采，不再永久卡死。
-            # _back_since is None 才算"回不到"：手已在基线附近时只是还没
-            # 稳定够 rearm_hold，基线是好的，不能抢在 REARMED 前把它丢掉。
-            if (self._disarmed_since is not None
-                    and self._back_since is None
-                    and now - self._disarmed_since >= self.recalib_after
-                    and natural_pose(deg)):
-                print('%s RECALIB (baseline stale, arms natural)' % ts(),
-                      flush=True)
-                self.baseline = None
-                self._samples = []
-                self._calib_t0 = None
-                self._disarmed_since = None
-                self._above_since = None
-                self._above_side = None
-                self._back_since = None
-                self.armed = True
-            return None
-        # 静默期：从"上次动作结束"算起 cooldown 秒（动作本身 5.6s，
-        # 旧版从触发时算，动作一结束冷却早过了，手还在晃就立刻再触发）。
-        quiet_until = max(self.last_trigger, self._done_at) + self.cooldown
-        if now < quiet_until:
-            self._above_since = None
-            self._above_side = None
-            return None
-        side = max(dev, key=dev.get)
-        if dev[side] > self.threshold:
-            if self._above_side != side or self._above_since is None:
-                self._above_side = side
-                self._above_since = now
-            elif now - self._above_since >= self.sustain:
-                self.armed = False
-                self._disarmed_since = now
-                self._back_since = None
-                self.last_trigger = now
-                self._above_since = None
-                self._above_side = None
-                print('%s TRIGGER %s dev=%.1f deg' % (ts(), side, dev[side]),
-                      flush=True)
-                return side
-        else:
-            self._above_since = None
-            self._above_side = None
-        return None
 
 
 def fetch_joints(url, timeout=2):
+    """只读：取关节角度、帧龄、帧号。帧号用于去重（相同帧不推进计时）。"""
     with urllib.request.urlopen(url, timeout=timeout) as r:
         d = json.loads(r.read())
     deg = {j['name']: j['deg'] for j in d.get('joints', [])}
     return deg, d.get('age_s'), d.get('frames', 0)
 
 
+def fetch_status(url, timeout=0.3):
+    """只读：取 mouth_talk 状态。短超时——状态接口慢不能拖慢关节轮询。
+
+    取不到时返回 None，SpeechGate 会记为未知（默认阻断）。
+    """
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+class StatusPoller(threading.Thread):
+    """后台轮询 /status，主循环只读最新值，不因 HTTP 阻塞。
+
+    说话判断只看 speaking/enabled，不看文本；主控说的话、用户说话引起的
+    任何状态变化都由 mouth_talk 自己汇总。
+    """
+
+    def __init__(self, url, gate, interval=0.25, timeout=0.3, log=None):
+        threading.Thread.__init__(self, daemon=True)
+        self.url = url
+        self.gate = gate
+        self.interval = max(0.05, float(interval))
+        self.timeout = float(timeout)
+        self._stop = threading.Event()
+        self._log = log or (lambda m: print(m, flush=True))
+        self.fails = 0
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                st = fetch_status(self.url, self.timeout)
+                self.fails = 0
+            except Exception as e:  # 超时/拒连/JSON 错都算未知
+                st = None
+                self.fails += 1
+                if self.fails in (1, 20):
+                    self._log('%s STATUS_FAIL %s (mouth_talk 在跑吗？)'
+                              % (ts(), e))
+            self.gate.sample(st, time.monotonic())
+            self._stop.wait(self.interval)
+
+    def stop(self):
+        self._stop.set()
+
+
+class HoldFileWatcher(threading.Thread):
+    """外部牵手证据桥（只读文件）。
+
+    每行一个样本：``left`` / ``right``，或 ``{"side":"left","seq":12}``。
+    行里的 seq 可选；没有 seq 时用本地单调时间戳判新。文件每行只能代表
+    “此刻还牵着”，不是“曾经牵过”——旧样本不会因为新角度帧而续命。
+    本进程不向该文件写任何东西。
+    """
+
+    def __init__(self, path, tracker, interval=0.1, log=None):
+        threading.Thread.__init__(self, daemon=True)
+        self.path = path
+        self.tracker = tracker
+        self.interval = max(0.02, float(interval))
+        self._stop = threading.Event()
+        self._log = log or (lambda m: print(m, flush=True))
+        self._offset = 0
+        self._lineno = 0
+        self.bad = 0
+
+    def _parse(self, line):
+        s = line.strip()
+        if not s:
+            return None, None
+        if s.startswith('{'):
+            try:
+                o = json.loads(s)
+            except ValueError:
+                self.bad += 1
+                return None, None
+            side = o.get('side')
+            seq = o.get('seq')
+            if o.get('valid') is False:
+                return None, None
+            return side, seq
+        return s, None
+
+    def poll_once(self):
+        try:
+            with open(self.path, 'r', encoding='utf-8') as f:
+                f.seek(self._offset)
+                lines = f.readlines()
+                self._offset = f.tell()
+        except FileNotFoundError:
+            return 0
+        except OSError as e:
+            self._log('%s HOLD_FILE_FAIL %s' % (ts(), e))
+            return 0
+        n = 0
+        for line in lines:
+            side, seq = self._parse(line)
+            if side is None:
+                continue
+            self._lineno += 1
+            if seq is None:
+                seq = self._lineno
+            if self.tracker.update(side, time.monotonic(), seq=seq):
+                n += 1
+        return n
+
+    def run(self):
+        while not self._stop.is_set():
+            self.poll_once()
+            self._stop.wait(self.interval)
+
+    def stop(self):
+        self._stop.set()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description='Q1 arm-lift -> teddy look-at')
+    # ---- 角度判定（两种模式共用） ----
     p.add_argument('--threshold', type=float, default=15.0)
     p.add_argument('--sustain', type=float, default=0.4)
     p.add_argument('--rearm', type=float, default=8.0)
@@ -280,41 +271,119 @@ def main(argv=None):
     p.add_argument('--recalib-after', type=float, default=30.0,
                    help='触发后持续多少秒回不到基线附近且姿势自然下垂时，'
                         '自动重新校准（脏基线自愈，0=禁用）')
+    p.add_argument('--max-age', type=float, default=1.0,
+                   help='关节帧龄上限（秒），超过视为陈旧')
+    p.add_argument('--max-gap', type=float, default=0.6,
+                   help='两次新鲜帧最大间隔（秒），超过视为断流并中断连续计时')
+    # ---- 模式 ----
+    p.add_argument('--compat-angle', action='store_true',
+                   help='兼容模式：只靠角度+屏蔽判定（仍可能被摆臂/自主动作'
+                        '误触发，仅供回归对照与临时回退，禁止自动降级）')
+    # ---- 说话屏蔽 ----
+    p.add_argument('--speech-url', default=SPEECH_URL)
+    p.add_argument('--no-speech-gate', action='store_true',
+                   help='不读 mouth_talk /status（不推荐：说话时会误触发）')
+    p.add_argument('--status-interval', type=float, default=0.25)
+    p.add_argument('--status-timeout', type=float, default=0.3,
+                   help='状态查询超时，故意比关节轮询短')
+    p.add_argument('--status-max-age', type=float, default=1.0,
+                   help='状态样本多旧就算未知')
+    p.add_argument('--allow-unknown-speech', action='store_true',
+                   help='说话状态未知时仍允许触发（默认阻断）')
+    # ---- 外力牵手证据 ----
+    p.add_argument('--hold-file', default=None,
+                   help='外部牵手证据桥（只读）：每行 left/right 或'
+                        ' {"side":"left","seq":3}')
+    p.add_argument('--hold-min-samples', type=int, default=3,
+                   help='窗口内至少几个样本才算持续牵手（单帧不算）')
+    p.add_argument('--hold-window', type=float, default=0.8)
+    p.add_argument('--hold-grace', type=float, default=1.5,
+                   help='牵手信号消失多久才算松手（短暂丢样本不算）')
+    # ---- 运行 ----
     p.add_argument('--hold', type=float, default=0.0,
                    help='整段做完后额外停留秒数（脚本内部已满5s才回中）')
     p.add_argument('--flip-pan', action='store_true')
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--test-look', choices=['left', 'right'])
     p.add_argument('--joints-url', default=JOINTS_URL)
+    p.add_argument('--record', default=None,
+                   help='把每帧判定写成 JSONL（只读采集，不影响动作）')
     p.add_argument('--no-idle', action='store_true',
-                   help='（已废弃，保留兼容）现在默认回中后就静止，不播待机表情')
+                   help='（已废弃，保留兼容）现在默认回中就静止，不播待机表情')
     a = p.parse_args(argv)
 
     if a.test_look:
         ok = run_look(a.test_look, a.flip_pan, a.dry_run, hold=a.hold)
         return 0 if ok else 1
 
-    det = LiftDetector(a.threshold, a.sustain, a.rearm, a.cooldown,
-                       recalib_after=(a.recalib_after
-                                      if a.recalib_after > 0 else 1e18),
-                       rearm_hold=a.rearm_hold)
+    strict = not a.compat_angle
+    speech = None
+    if not a.no_speech_gate:
+        speech = SpeechGate(max_age=a.status_max_age,
+                            block_on_unknown=not a.allow_unknown_speech)
+    actions = ActionGate()
+    handhold = HandHoldTracker(min_samples=a.hold_min_samples,
+                               window=a.hold_window,
+                               release_grace=a.hold_grace)
+
+    common = dict(threshold=a.threshold, sustain=a.sustain, rearm=a.rearm,
+                  cooldown=a.cooldown, max_age=a.max_age, max_gap=a.max_gap,
+                  recalib_after=(a.recalib_after if a.recalib_after > 0
+                                 else 1e18),
+                  rearm_hold=a.rearm_hold)
+    det = LiftDetector(mode='strict' if strict else 'compat', speech=speech,
+                       actions=actions, handhold=handhold, **common)
+    det_cmp = None
+    if a.dry_run:
+        # 对照：同一帧再跑一份兼容判定，只记录不动作
+        det_cmp = LiftDetector(mode='compat', speech=speech, actions=actions,
+                               handhold=None, **common)
+
     busy = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, _bye)
-    print('%s ARM_LOOK_START threshold=%.1f sustain=%.2f rearm=%.1f '
-          'rearm_hold=%.1f cooldown=%.1f dry=%s' % (
-              ts(), a.threshold, a.sustain, a.rearm, a.rearm_hold,
-              a.cooldown, a.dry_run), flush=True)
+
+    recorder = None
+    if a.record:
+        try:
+            from collect import Recorder
+            recorder = Recorder(a.record)
+        except Exception as e:
+            print('%s RECORD_DISABLED %s' % (ts(), e), flush=True)
+
+    poller = None
+    if speech is not None:
+        poller = StatusPoller(a.speech_url, speech, a.status_interval,
+                              a.status_timeout)
+        poller.start()
+    holder = None
+    if a.hold_file:
+        holder = HoldFileWatcher(a.hold_file, handhold)
+        holder.start()
+
+    print('%s ARM_LOOK_START mode=%s threshold=%.1f sustain=%.2f rearm=%.1f '
+          'rearm_hold=%.1f cooldown=%.1f max_age=%.1f max_gap=%.1f dry=%s '
+          'speech_gate=%s hold_source=%s' % (
+              ts(), 'strict' if strict else 'compat', a.threshold, a.sustain,
+              a.rearm, a.rearm_hold, a.cooldown, a.max_age, a.max_gap,
+              a.dry_run, speech is not None, a.hold_file or 'NONE'), flush=True)
+    if strict and not a.hold_file:
+        print('%s STRICT_SILENT 无外力牵手证据源（--hold-file 未设置）：'
+              '严格模式不会触发；外力牵手识别尚未验证。' % ts(), flush=True)
 
     def worker(side):
         busy.set()
         try:
             run_look(side, a.flip_pan, a.dry_run, hold=a.hold)
         finally:
-            det.notify_done(time.monotonic())
+            done = time.monotonic()
+            det.notify_done(done)
+            if det_cmp is not None:
+                det_cmp.notify_done(done)
             busy.clear()
 
     fails = 0
+    last_cmp = -1e9
     while True:
         try:
             deg, age, frames = fetch_joints(a.joints_url)
@@ -324,10 +393,39 @@ def main(argv=None):
             if fails in (1, 30):
                 print('%s JOINTS_FETCH_FAIL %s (joint-web 在跑吗?)' % (ts(), e),
                       flush=True)
+            det.interrupt('fetch_fail')   # 失败期间不推进任何连续计时
             time.sleep(1.0)
             continue
         if not busy.is_set():
-            side = det.feed(deg, age, time.monotonic())
+            now = time.monotonic()
+            side = det.feed(deg, age, now, frames=frames)
+            cmp_side = (det_cmp.feed(deg, age, now, frames=frames)
+                        if det_cmp is not None else None)
+            if det_cmp is not None and (cmp_side or side
+                                        or now - last_cmp >= 1.0):
+                last_cmp = now
+                print('%s COMPARE compat=%s strict=%s reason=%s dev=%s' % (
+                    ts(), cmp_side, side, det.reason,
+                    det.snapshot(deg).get('dev')), flush=True)
+            if recorder is not None:
+                recorder.write({
+                    'frames': frames, 'age_s': age,
+                    'deg': {k: v for k, v in deg.items()
+                            if 'shoulder' in k or 'elbow' in k},
+                    'speech': {'speaking': getattr(speech, 'speaking', None),
+                               'enabled': getattr(speech, 'enabled', None),
+                               'tts_samples': getattr(speech, 'tts_samples', 0),
+                               'reason': getattr(speech, 'reason', 'off')},
+                    'action': {'phase': actions.phase,
+                               'id': actions.action_id,
+                               'source': actions.source},
+                    'hold': {'confirmed': handhold.confirmed(now),
+                             'source_connected': handhold.src_connected},
+                    'decision': {'side': side, 'reason': det.reason,
+                                 'armed': det.armed,
+                                 'locked': det._locked,
+                                 'compat': cmp_side},
+                })
             if side:
                 busy.set()   # 先占位再起线程，避免线程还没 set 就又喂一帧
                 threading.Thread(target=worker, args=(side,),

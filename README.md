@@ -50,6 +50,27 @@ bash mouth_talk/start.sh --port 8083 --active --states 2,3 --grace 0.4 \
 systemd 常驻写法见 `mouth_talk/mouth-talk.service`（`After=servo-web.service`，`Restart=always`）。
 踩坑过程与字节布局见 [mouth_talk/README.md](mouth_talk/README.md)。
 
+## 触发判断加固（第一阶段，2026-12-13）
+
+抬手转头从「只靠肩角」改成**两层判断**，避免走路摆臂、说话手势、自主挥手误触发：
+
+1. **帧闸门**：相同 `frames`、帧号回退、帧龄 > 1s、间隔 > 0.6s、关键关节缺失或 NaN
+   都会中断连续计时，恢复后重新积累；
+2. **说话/自主动作屏蔽**：读 `mouth_talk /status`（短超时 0.3s），ActionGate 覆盖
+   招手 3001 / 挥手 3004 / 讲话 3012–3014，动作结束后要求稳定回位；
+3. **严格模式（默认）**：还要有「新鲜、连续、能区分左右」的外力牵手证据才触发，
+   接口是只读文件桥 `--hold-file`。没有证据就静默，不会用角度自己触发。
+
+```bash
+python3 -m pytest tests -q                                  # 31 项离线回归
+python3 arm_look/arm_look.py --dry-run                      # 只看判定（含 compat 对照）
+python3 arm_look/collect.py --out run.jsonl --duration 120  # 板端只读采集
+python3 arm_look/replay.py run.jsonl --mode both            # 离线回放评分
+```
+
+细节、残余风险与回退步骤见 [arm_look/README.md](arm_look/README.md) 第一节「第一阶段」。
+外力牵手识别目前**尚未在真机验证**。
+
 ## 环境
 
 - RDK X5 + ROS 2 Humble（`mouth_talk` 需要 ROS；`arm_look` 不需要）
