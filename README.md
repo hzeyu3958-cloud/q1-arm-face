@@ -63,7 +63,7 @@ systemd 常驻写法见 `mouth_talk/mouth-talk.service`（`After=servo-web.servi
    证据三态「牵住 / 已松开 / 未知」，**未知不解锁也不补播**，只有明确松手才能进入下一轮。
 
 ```bash
-python3 -m pytest -q tests                                  # 67 项离线回归
+python3 -m pytest -q tests                                  # 95 项离线回归
 python3 arm_look/arm_look.py --dry-run                      # 只看判定（含 compat 对照）
 python3 arm_look/collect.py --out run.jsonl --duration 120  # 板端只读采集
 python3 arm_look/replay.py run.jsonl --mode both            # 离线回放评分（按牵手区间）
@@ -72,7 +72,8 @@ python3 arm_look/replay.py run.jsonl --mode both            # 离线回放评分
 细节、残余风险与回退步骤见 [arm_look/README.md](arm_look/README.md) 第一节「第一阶段」。
 2026-12-13 复验修正的逐条对照与「修正前后复现结果」见
 [DELIVERY_PHASE1_FIX.md](DELIVERY_PHASE1_FIX.md)、
-[DELIVERY_PHASE1_ROUND3.md](DELIVERY_PHASE1_ROUND3.md)。
+[DELIVERY_PHASE1_ROUND3.md](DELIVERY_PHASE1_ROUND3.md)、
+[DELIVERY_PHASE1_ROUND4.md](DELIVERY_PHASE1_ROUND4.md)。
 外力牵手识别目前**尚未在真机验证**。
 
 ## 环境

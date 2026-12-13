@@ -397,8 +397,8 @@ def main(argv=None):
                         ' {"side":"left","seq":3,"t":墙钟秒}')
     p.add_argument('--hold-max-age', type=float, default=0.6,
                    help='来源时间比本地老多少秒算历史/积压')
-    p.add_argument('--hold-clock-skew', type=float, default=5.0,
-                   help='来源时钟最多可超前本地多少秒')
+    p.add_argument('--hold-clock-skew', type=float, default=1.0,
+                   help='来源时钟最多可超前本地多少秒（与 arm_look 实时一致）')
     p.add_argument('--speech-min-samples', type=int, default=1,
                    help='tts_samples 低于该值按未知处理（采零样本场景用 0）')
     p.add_argument('--expect', choices=['left', 'right', 'none'], default=None,
@@ -421,11 +421,22 @@ def main(argv=None):
     rec = Recorder(a.out)
 
     def record_hold_event(kind, side, t, seq=None, **extra):
-        """原始牵手事件（含松手）落盘：回放只认这些，不认判定结果。"""
-        rec.write({'kind': kind, 'side': side, 'seq': seq,
-                   'source': extra.get('source'),
-                   'verified': extra.get('verified'),
-                   't_mono': round(float(t), 4)})
+        """原始牵手事件（含松手）落盘：回放只认这些，不认判定结果。
+
+        ``t_mono`` 到达 / ``t_sample`` 判定采样 / ``t_src`` 来源墙钟，三者分开存。
+        """
+        arrive = extra.get('t_arrive')
+        ev = {'kind': kind, 'side': side, 'seq': seq,
+              'source': extra.get('source'),
+              'verified': extra.get('verified'),
+              't_mono': round(float(t if arrive is None else arrive), 4),
+              't_sample': round(float(t), 4)}
+        if extra.get('t_src') is not None:
+            try:
+                ev['t_src'] = round(float(extra['t_src']), 4)
+            except (TypeError, ValueError):
+                pass
+        rec.write(ev)
 
     def record_hold_skip(kind, side, seq, reason, detail):
         rec.write({'kind': 'hold_skip', 'event_kind': kind, 'side': side,

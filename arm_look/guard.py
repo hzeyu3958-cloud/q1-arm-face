@@ -327,10 +327,13 @@ class ActionGate(object):
 class HandHoldTracker(object):
     """外部"实际牵手"证据，三态：``held`` / ``released`` / ``unknown``。
 
-    ``update(side, now, seq=..., valid=True, t_src=...)``
-        有效握手样本。``seq`` 严格递增、时间戳严格前进才算新样本；同时给了
-        来源时间和序号时**两者都要验新**（同一采样时刻的重复上报不能拼成持续
-        牵手）。旧样本不能用新的肩角帧"续命"。
+    ``update(side, now, seq=..., valid=True, t_src=..., t_arrive=...)``
+        有效握手样本。``now`` 是**判定使用的采样时刻**（到达时间减样本年龄），
+        新鲜度按它算；``t_arrive`` 是实际读到该行的时刻（只用于落盘）。``seq``
+        严格递增、时间戳严格前进才算新样本；同时给了来源时间和序号时**两者都
+        要验新**（同一采样时刻的重复上报不能拼成持续牵手）。旧样本不能用新的
+        肩角帧"续命"。本地单调时间与来源墙钟**分开校验**，所以只带序号的
+        松手不会被当成乱序。
 
     ``release(side=None, now=...)``
         明确的松手事件（``holding:false`` / ``release``）。松手锁存到该侧出现
@@ -362,7 +365,8 @@ class HandHoldTracker(object):
         self.release_grace = float(release_grace)
         self.samples = []          # [(t, side)]
         self.last_seq = None
-        self.last_time = {'left': None, 'right': None}   # 来源时间优先
+        self.last_time = {'left': None, 'right': None}   # 本地单调（判定时刻）
+        self.last_src_time = {'left': None, 'right': None}  # 来源墙钟
         self.last_seen = {'left': None, 'right': None}
         self.released_at = {'left': None, 'right': None}
         self.last_release_seen = {'left': None, 'right': None}
@@ -373,28 +377,41 @@ class HandHoldTracker(object):
                        'releases': 0, 'resets': 0, 'invalidated': 0}
 
     # -- 记录用回调：把原始证据事件原样交给采集器（不参与判定） --
-    def _emit(self, kind, side, now, seq=None, **extra):
+    def _emit(self, kind, side, now, seq=None, t_arrive=None, **extra):
         if self._on_event is None:
             return
         try:
-            self._on_event(kind=kind, side=side, t=now, seq=seq, **extra)
+            self._on_event(kind=kind, side=side, t=now, seq=seq,
+                           t_arrive=t_arrive, **extra)
         except Exception:
             pass
 
     def _seq_ok(self, seq, now, t_src=None, sides=('left', 'right')):
-        """时间严格前进 + 序号严格递增；两者同时给就都验。
+        """本地时刻/来源墙钟各自严格前进 + 序号严格递增。
 
+        两类时间刻度不同（单调秒 vs Unix 秒），**必须分开比**：松手带 ``seq``
+        不带 ``t`` 时只用本地时刻，不会被上一轮来源时间误判成乱序。
         时间按侧分别记：同一时刻左右各上报一条是合法的（两侧冲突需要两边
-        都有样本）；同一侧的同一时刻重复上报不算持续牵手。
+        都有样本）；同一侧同一时刻的重复上报不算持续牵手。
         """
         try:
-            ts = float(now if t_src is None else t_src)
+            ts = float(now)
         except (TypeError, ValueError):
             return False
         for s in sides:
             lt = self.last_time.get(s)
             if lt is not None and ts <= lt:
                 return False
+        src = None
+        if t_src is not None:
+            try:
+                src = float(t_src)
+            except (TypeError, ValueError):
+                return False
+            for s in sides:
+                ls = self.last_src_time.get(s)
+                if ls is not None and src <= ls:
+                    return False
         if seq is not None:
             try:
                 seq = int(seq)
@@ -405,14 +422,16 @@ class HandHoldTracker(object):
             self.last_seq = seq
         for s in sides:
             self.last_time[s] = ts
+            if src is not None:
+                self.last_src_time[s] = src
         return True
 
     def update(self, side, now, seq=None, valid=True, source='event',
-               t_src=None):
+               t_src=None, t_arrive=None):
         if not valid or side not in ('left', 'right'):
             return self.invalidate(side if side in ('left', 'right') else None,
                                    now=now, seq=seq, source=source,
-                                   t_src=t_src)
+                                   t_src=t_src, t_arrive=t_arrive)
         if not self._seq_ok(seq, now, t_src, (side,)):
             self.counts['rejected'] += 1
             return False
@@ -424,11 +443,12 @@ class HandHoldTracker(object):
         # released_at / invalidated_at 保留为"最后一次明确事件"的历史：
         # 新样本时间更晚就算 held，两个事件之间的瞬间仍然按事件本身算。
         self.counts['accepted'] += 1
-        self._emit('hold', side, now, seq, source=source, t_src=t_src)
+        self._emit('hold', side, now, seq, source=source, t_src=t_src,
+                   t_arrive=t_arrive)
         return True
 
     def release(self, side=None, now=0.0, seq=None, source='event',
-                verified=True, t_src=None):
+                verified=True, t_src=None, t_arrive=None):
         """明确的"已松手"。side=None 表示两侧都松开。"""
         sides = ('left', 'right') if side not in ('left', 'right') else (side,)
         if not self._seq_ok(seq, now, t_src, sides):
@@ -445,11 +465,11 @@ class HandHoldTracker(object):
         self._emit('hold_release',
                    side if side in ('left', 'right') else None,
                    now, seq, source=source, verified=bool(verified),
-                   t_src=t_src)
+                   t_src=t_src, t_arrive=t_arrive)
         return True
 
     def invalidate(self, side=None, now=0.0, seq=None, source='event',
-                   t_src=None):
+                   t_src=None, t_arrive=None):
         """数据失效：撤销该侧确认，但**不是**松手、不解锁。"""
         sides = ('left', 'right') if side not in ('left', 'right') else (side,)
         if not self._seq_ok(seq, now, t_src, sides):
@@ -461,7 +481,7 @@ class HandHoldTracker(object):
         self.counts['invalidated'] += 1
         self._emit('hold_invalid',
                    side if side in ('left', 'right') else None,
-                   now, seq, source=source, t_src=t_src)
+                   now, seq, source=source, t_src=t_src, t_arrive=t_arrive)
         return True
 
     def state(self, side, now):
@@ -508,6 +528,7 @@ class HandHoldTracker(object):
         self.samples = []
         self.last_seq = None
         self.last_time = {'left': None, 'right': None}
+        self.last_src_time = {'left': None, 'right': None}
         self.last_seen = {'left': None, 'right': None}
         self.released_at = {'left': None, 'right': None}
         self.last_release_seen = {'left': None, 'right': None}

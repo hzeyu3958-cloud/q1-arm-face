@@ -16,7 +16,11 @@
 * 牵手证据：``{"kind":"hold","side":"left","seq":N,"t_src":...}`` /
   ``{"kind":"hold_release",...}`` / ``{"kind":"hold_invalid",...}`` —— 这是
   **信号源原始事件**，不是 ``frame.hold.confirmed``（后者是判定结果，回放一律不读）；
-  ``t_mono`` 是到达时间（喂入顺序与 NOW 都按它），``t_src`` 是来源时间（只用来验新）；
+  ``t_mono`` 是到达时间（喂入顺序与 NOW 都按它），``t_src`` 是来源时间（只用来验新），
+  ``t_sample`` 是判定用采样时刻（新鲜度按它算，缺则用到达时间）；
+* 派发与执行：``{"kind":"dispatch"|"suppress"|"action_result","side":...,"ok":...}``
+  —— 判定、派发、忙碩抑制、动作执行四层分开统计；纯采集文件没有这些记录，
+  报告里标 ``dispatch.unknown=true``（不把检测当成派发，也不补播）；
 * 人工标记：``{"kind":"marker","event":"scene|expect|hold_mark|release_mark"}``；
 * 运行配置：``{"kind":"meta","mode":...,"speech_gate":bool,"params":{...},
   "hold_params":{...}}``——回放按它还原；缺字段 / 被命令行覆盖会在报告里标出。
@@ -53,7 +57,8 @@ RELEASE_SLACK = 0.5
 HOLD_JOIN_GAP = 0.6
 
 SUPPORTED = ('frame', 'hold', 'hold_release', 'hold_invalid', 'marker',
-             'meta', 'log', 'action', 'signal', 'hold_skip')
+             'meta', 'log', 'action', 'signal', 'hold_skip',
+             'dispatch', 'suppress', 'action_result')
 
 # 与 arm_look 命令行默认值一致：记录里没带就用这份
 DEFAULTS = dict(threshold=15.0, sustain=0.4, rearm=8.0, rearm_hold=1.5,
@@ -323,11 +328,24 @@ def replay(path, mode='strict', params=None, show=False):
             src_base['base'] = ts - t
         return round(ts - src_base['base'], 6)
 
+    def smp_rel(rec, t):
+        """判定用的采样时刻：与到达时间同一单调时钟，只减基准。"""
+        ts = rec.get('t_sample')
+        if ts is None:
+            return t
+        try:
+            return round(float(ts) - base, 6)
+        except (TypeError, ValueError):
+            return t
+
     holds_present = any(r.get('kind') in ('hold', 'hold_release',
                                           'hold_invalid') for r in recs)
     marks = []
     hold_events = []
     scenes = []
+    dispatched = []        # [(t, side)] 真正派发过动作的
+    suppressed = []        # [(t, side)] 因忙碌被抑制（不补播）
+    action_events = []     # [(t, side, ok)]
     cur = Scene('(before-first-scene)', None, 0.0)
     scenes.append(cur)
     triggers = []          # [(t, side, frames)]
@@ -359,17 +377,25 @@ def replay(path, mode='strict', params=None, show=False):
         elif kind in ('hold', 'hold_release', 'hold_invalid'):
             side = rec.get('side')
             t_src = src_rel(rec, t)      # 按来源时间验新，NOW 仍用到达时间
+            t_smp = smp_rel(rec, t)      # 新鲜度按采样时刻，不靠延迟到达续命
             if handhold is not None:
                 if kind == 'hold' and side in ('left', 'right'):
-                    handhold.update(side, t, seq=rec.get('seq'),
-                                    source='file', t_src=t_src)
+                    handhold.update(side, t_smp, seq=rec.get('seq'),
+                                    source='file', t_src=t_src, t_arrive=t)
                 elif kind == 'hold_release':
-                    handhold.release(side, t, seq=rec.get('seq'),
-                                     source='file', t_src=t_src)
+                    handhold.release(side, t_smp, seq=rec.get('seq'),
+                                     source='file', t_src=t_src, t_arrive=t)
                 elif kind == 'hold_invalid':
-                    handhold.invalidate(side, t, seq=rec.get('seq'),
-                                        source='file', t_src=t_src)
+                    handhold.invalidate(side, t_smp, seq=rec.get('seq'),
+                                        source='file', t_src=t_src,
+                                        t_arrive=t)
             hold_events.append((t, kind, side))
+        elif kind == 'dispatch':
+            dispatched.append((t, rec.get('side')))
+        elif kind == 'suppress':
+            suppressed.append((t, rec.get('side')))
+        elif kind == 'action_result':
+            action_events.append((t, rec.get('side'), rec.get('ok')))
         elif kind == 'marker':
             ev = rec.get('event')
             if ev == 'scene':
@@ -411,12 +437,15 @@ def replay(path, mode='strict', params=None, show=False):
         hi = sc.t_end if sc.t_end is not None else last_t
         sc_iv = [iv for iv in intervals if lo - 1e-6 <= iv.t_start <= hi]
         sc_false = [tr for tr in false_triggers if lo - 1e-6 <= tr[0] <= hi]
+        in_scene = (lambda e: lo - 1e-6 <= e[0] <= hi)
         row = {'scene': sc.name, 'expect': sc.expect,
                'seconds': round(max(0.0, hi - lo), 2), 'frames': sc.frames,
                'triggers': len(sc.triggers),
                'sides': [s for _, s, _ in sc.triggers],
                'false_trigger': len(sc_false), 'missed': 0, 'wrong_side': 0,
                'repeated': 0, 'latency_s': None,
+               'dispatched': sum(1 for e in dispatched if in_scene(e)),
+               'suppressed': sum(1 for e in suppressed if in_scene(e)),
                'intervals': [iv.score() for iv in sc_iv]}
         if sc_iv:
             row['missed'] = sum(1 for iv in sc_iv if iv.verdict == 'missed')
@@ -444,6 +473,17 @@ def replay(path, mode='strict', params=None, show=False):
         'false_triggers': sum(r['false_trigger'] for r in rows),
         'false_trigger_scenes': sum(1 for r in rows if r['false_trigger']),
         'config': cfg_info,
+        # 判定 → 派发 → 抑制 → 执行，四层分开：检测命中不等于动作真的跑了
+        'dispatch': {
+            'recorded': bool(dispatched or suppressed),
+            'unknown': not bool(dispatched or suppressed),
+            'detected': len(triggers),
+            'dispatched': len(dispatched),
+            'suppressed': len(suppressed),
+            'action_ok': sum(1 for e in action_events if e[2] is True),
+            'action_failed': sum(1 for e in action_events if e[2] is False),
+            'action_unknown': max(0, len(dispatched) - len(action_events)),
+        },
         'missed_holds': sum(1 for iv in intervals if iv.verdict == 'missed'),
         'wrong_side_holds': sum(1 for iv in intervals
                                 if iv.verdict == 'wrong_side'),
@@ -519,6 +559,14 @@ def main(argv=None):
         if mode == 'strict' and totals['hold_input'] == 'none':
             print('[warn] 文件里没有 kind=hold / hold_release 原始牵手事件：'
                   '严格模式必然全部静默，不能当作验收通过。')
+        d = totals['dispatch']
+        if d['unknown']:
+            print('[warn] 没有 dispatch/suppress 记录（纯采集文件）：判定 %d 次，'
+                  '是否真的派发、执行结果均未知。' % d['detected'])
+        else:
+            print('派发 %d 次，忙碌抑制 %d 次，执行成功 %d / 失败 %d / 未回执 %d'
+                  % (d['dispatched'], d['suppressed'], d['action_ok'],
+                     d['action_failed'], d['action_unknown']))
         for iv in iv_rows:
             print('  · 牵手 %-5s %6.2fs–%6.2fs  触发%d  延迟%s  → %s'
                   % (iv['side'], iv['start'], iv['end'], iv['triggers'],

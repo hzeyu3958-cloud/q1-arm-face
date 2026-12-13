@@ -94,6 +94,9 @@ def ts():
     return time.strftime('%H:%M:%S')
 
 
+_MISSING = object()      # 区分「字段没写」与「写了非法值」
+
+
 def look_side(side, flip=False):
     """哪只手被抬起 = 人在那一侧。抬左手 → 头转向左。
 
@@ -217,9 +220,15 @@ class HoldFileWatcher(threading.Thread):
         所以正式信号源应当带 ``t`` 或 ``seq``；
       * 文件被截断/重建 → 重新跳到末尾并 ``tracker.reset_source()`` 清序号；
       * 序号必须严格递增、来源时间必须前进，重复/乱序一律丢弃；
+      * 本地单调时间与来源墙钟**分开校验**：松手可以只带 ``seq``（不带
+        ``t``），不会被「Unix 时间 vs 单调时间」误判成乱序；
+      * ``holding`` / ``valid`` 必须是 JSON 布尔：``0``、``"false"``、``null``
+        都算非法（整行记 bad 跳过），绝不默认成「已牵手」；
+      * ``valid:false`` **优先于**松手：两者同时出现按失效处理（未知，不解锁）；
+      * ``side`` 写了但写错 → 整行记 bad，不会放大成「两侧松手」；
       * ``valid:false`` → ``invalidate``（未知），**不是**松手；
         ``holding:false`` / ``release`` 才是明确松手；
-      * 事件名不是字符串、``side`` 不是 left/right 等类型错误 → 计 bad 并跳过，
+      * 事件名不是字符串等类型错误 → 计 bad 并跳过，
         不中断读取、也绝不被推断成牵手或松手。
 
     时钟与重启约定：来源端与板端必须同一台机器或做过对时；进程重启后文件
@@ -263,9 +272,13 @@ class HoldFileWatcher(threading.Thread):
                 self.bad += 1
                 self.stats['bad'] += 1
                 return None
-            side = o.get('side')
-            if not isinstance(side, str) or side not in ('left', 'right'):
-                side = None
+            side_raw = o.get('side')
+            side = (side_raw if isinstance(side_raw, str)
+                    and side_raw in ('left', 'right') else None)
+            if side_raw is not None and side is None:
+                # 声明了侧别却写错：不猜。尤其不能把坏侧别放大成「两侧松手」
+                self._bad_line()
+                return None
             seq = o.get('seq')
             t_src = o.get('t')
             ev = o.get('event')
@@ -275,14 +288,18 @@ class HoldFileWatcher(threading.Thread):
                 self._bad_line()       # 事件名类型不对：整行坏，不当任何事件
                 return None
             ev = ev.strip().lower()
-            holding = o.get('holding')
-            valid = o.get('valid')
-            if (ev in ('release', 'letgo', 'released')
-                    or holding is False):
-                return ('release', side, seq, t_src)
+            # 布尔字段严格校验：0 / "false" / null 都不能被当成「已牵手」
+            holding = o.get('holding', _MISSING)
+            valid = o.get('valid', _MISSING)
+            if ((holding is not _MISSING and not isinstance(holding, bool))
+                    or (valid is not _MISSING and not isinstance(valid, bool))):
+                self._bad_line()
+                return None
+            # 失效优先：valid:false 与松手同时出现时按失效处理（不解锁）
             if valid is False or ev in ('invalid', 'invalidated'):
-                # 数据失效 ≠ 松手：只把该侧变成未知，不解锁
                 return ('invalid', side, seq, t_src)
+            if ev in ('release', 'letgo', 'released') or holding is False:
+                return ('release', side, seq, t_src)
             if ev:
                 self._bad_line()       # 未知事件名：不猜
                 return None
@@ -383,13 +400,16 @@ class HoldFileWatcher(threading.Thread):
                 t_mono = now
             if kind == 'release':
                 ok = self.tracker.release(side, t_mono, seq=seq,
-                                          source='file', t_src=t_src_used)
+                                          source='file', t_src=t_src_used,
+                                          t_arrive=now)
             elif kind == 'invalid':
                 ok = self.tracker.invalidate(side, t_mono, seq=seq,
-                                             source='file', t_src=t_src_used)
+                                             source='file', t_src=t_src_used,
+                                             t_arrive=now)
             else:
                 ok = self.tracker.update(side, t_mono, seq=seq,
-                                         source='file', t_src=t_src_used)
+                                         source='file', t_src=t_src_used,
+                                         t_arrive=now)
             if ok:
                 n += 1
                 self.stats['applied'] += 1
@@ -423,13 +443,13 @@ class Session(object):
     def __init__(self, det, det_cmp=None, speech=None, actions=None,
                  handhold=None, recorder=None, launch=None, log=None,
                  compare_period=1.0, clock=time.monotonic):
-        self.det = det
         self.det_cmp = det_cmp
         self.speech = speech
         self.actions = actions
         self.handhold = handhold
         self.recorder = recorder
         self.launch = launch
+        self.det = det
         self._log = log or (lambda m: None)
         self.clock = clock
         self.compare_period = float(compare_period)
@@ -459,22 +479,37 @@ class Session(object):
         if self.busy:
             self.stats['suppressed'] += 1
             self.suppressed.append((now, side))
+            self._write({'kind': 'suppress', 'side': side,
+                         't_mono': round(float(now), 4),
+                         'reason': self.det.reason})
             self._log('%s SUPPRESS %s (表情执行中，不排队不补播)'
                       % (ts(), side))
             return None
         self.busy = True
         self.stats['dispatched'] += 1
         self.looks.append((now, side))
+        self._write({'kind': 'dispatch', 'side': side,
+                     't_mono': round(float(now), 4),
+                     'reason': self.det.reason})
         if self.launch is not None:
             self.launch(side)
         return side
 
-    def finish(self, now=None):
+    def finish(self, now=None, side=None, ok=None):
         now = self.clock() if now is None else now
         self.busy = False
         self.det.notify_done(now)
         if self.det_cmp is not None:
             self.det_cmp.notify_done(now)
+        if side is not None or ok is not None:
+            # 动作执行结果单独落盘（判定/派发/执行三层分开统计）
+            self._write({'kind': 'action_result', 'side': side,
+                         'ok': (None if ok is None else bool(ok)),
+                         't_mono': round(float(now), 4)})
+
+    def _write(self, obj):
+        if self.recorder is not None:
+            self.recorder.write(obj)
 
     def record(self, deg, age_s, frames, now, side, cmp_side):
         if self.recorder is None:
@@ -585,15 +620,18 @@ def main(argv=None):
     def record_hold_event(kind, side, t, seq=None, **extra):
         """原始牵手事件落盘（回放只认这些，不认判定结果）。
 
-        ``t_mono`` 是**到达时间**（本地单调），``t_src`` 是来源端墙钟。回放按
-        到达顺序喂入、按来源时间验新，两者必须分开存。
+        ``t_mono`` 是**到达时间**（本地单调），``t_sample`` 是**判定用的采样
+        时刻**（到达减样本年龄，新鲜度按它算），``t_src`` 是来源端墙钟。
+        回放按到达顺序喂入、按采样时刻算新鲜度、按来源时间验新，三者必须分开存。
         """
         if recorder is None:
             return
         ev = {'kind': kind, 'side': side, 'seq': seq,
               'source': extra.get('source'),
               'verified': extra.get('verified'),
-              't_mono': round(float(t), 4)}
+              't_mono': round(float(t if extra.get('t_arrive') is None
+                                    else extra['t_arrive']), 4),
+              't_sample': round(float(t), 4)}
         if extra.get('t_src') is not None:
             try:
                 ev['t_src'] = round(float(extra['t_src']), 4)
@@ -677,7 +715,7 @@ def main(argv=None):
             if not ok:
                 print('%s LOOK_NOT_OK %s（动作返回失败，已释放忙碌状态；'
                       '冷却后仍可接受下一次合法请求）' % (ts(), side), flush=True)
-            sess.finish(time.monotonic())
+            sess.finish(time.monotonic(), side=side, ok=ok)
 
     sess.launch = lambda side: threading.Thread(
         target=worker, args=(side,), daemon=True).start()
