@@ -1,5 +1,6 @@
 # 测试产物，不提交
 bench.csv
+bench_v2.csv
 bench_fail_*/
 __pycache__/
 *.pyc

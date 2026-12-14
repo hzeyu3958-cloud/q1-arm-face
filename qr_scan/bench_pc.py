@@ -79,8 +79,14 @@ def main():
     print('相机帧尺寸 %s，解码器 %s' % (first['shape'], a.decoder))
 
     times, miss, wrong = [], 0, 0
-    with open(os.path.join(HERE, 'bench.csv'), 'a', newline='', encoding='utf-8') as f:
+    path = os.path.join(HERE, 'bench_v2.csv')      # 列变了，不和旧 bench.csv 混写
+    new_file = not os.path.exists(path)
+    with open(path, 'a', newline='', encoding='utf-8') as f:
         wr = csv.writer(f)
+        if new_file:
+            wr.writerow(['time', 'label', 'decoder', 'i', 'result', 'sec', 'sharp',
+                         'eye', 'frames', 'decodes', 'located', 'first_loc',
+                         'fail', 'wrong_text'])
         for i in range(1, a.n + 1):
             beep(LO, 300)
             print('[%d/%d] 放下手机，%d 秒后举起' % (i, a.n, a.rest), flush=True)
@@ -92,6 +98,8 @@ def main():
             r = json.loads(out.readline())
             text = r['text'] or ''
             result = 'ok' if text == a.expect else 'miss' if not text else 'wrong'
+            # 误扫到真实付款码时不落盘原文
+            shown = text if text.startswith('DEMO-') else '<非演示码 len=%d>' % len(text)
             if result == 'ok':
                 times.append(r['sec'])
                 beep(HI, 120, n=2)
@@ -101,17 +109,22 @@ def main():
             else:
                 wrong += 1
                 beep(MID, 200, n=3)
+            fail = ''
             if r['fail']:
+                fail = '%02d_%s' % (i, r['fail'])
                 try:
-                    sftp.get('/root/bench_fail/' + r['fail'], os.path.join(fail_dir, r['fail']))
+                    sftp.get('/root/bench_fail/' + r['fail'], os.path.join(fail_dir, fail))
                 except OSError:
-                    pass
-            wr.writerow([a.label, i, result, r['sec'], r['sharp'], r['eye'] or '',
-                         r['frames'], r['decodes'], text if result == 'wrong' else ''])
+                    fail = 'download_failed'
+            wr.writerow([time.strftime('%Y-%m-%d %H:%M:%S'), a.label, a.decoder, i,
+                         result, r['sec'], r['sharp'], r['eye'] or '', r['frames'],
+                         r['decodes'], r['located'], r['first_loc'], fail,
+                         shown if result == 'wrong' else ''])
             f.flush()
-            print('     %s %.2fs 清晰度 %s 眼=%s 取帧=%s 解码次数=%s%s' % (
+            print('     %s %.2fs 清晰度 %s 眼=%s 取帧=%s 解码次数=%s 定位到=%s%s' % (
                 result, r['sec'], r['sharp'], r['eye'] or '-', r['frames'], r['decodes'],
-                (' 读到=%r' % text) if result == 'wrong' else ''), flush=True)
+                r['located'], (' 读到=%r' % shown) if result == 'wrong' else ''),
+                flush=True)
             time.sleep(1.0)
     inp.write('Q\n')
     inp.flush()

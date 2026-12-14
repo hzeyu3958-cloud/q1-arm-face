@@ -44,7 +44,7 @@ python bench_pc.py --label 20cm_室内 -n 20 --rest 4 --timeout 3
 
 ## 结果
 
-`bench.csv` 每行一轮，列为：
+`bench_v2.csv` 每行一轮（首行是表头），主要列：
 
 | 列 | 含义 |
 |---|---|
@@ -56,6 +56,9 @@ python bench_pc.py --label 20cm_室内 -n 20 --rest 4 --timeout 3
 | eye | 是哪只眼读到的（上/下） |
 | frames | 这次尝试里取到的帧数 |
 | decodes | 调了多少次解码 |
+| located | 定位到码的次数。漏读且为 0 多半是没拍到或没认出码；大于 0 是看到了但读不出 |
+| first_loc | 第一次定位到码的时间（秒） |
+| fail | 对应的失败画面文件名 |
 | 末列 | 读错时记下实际读到的内容 |
 
 失败时的相机画面存在 `bench_fail_<label>/`（板端在 `/root/bench_fail/`），用来分析失败原因。
